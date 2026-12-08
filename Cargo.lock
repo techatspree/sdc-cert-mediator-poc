@@ -5,34 +5,18 @@ version = 4
 [[package]]
 name = "conformance"
 version = "0.1.0"
-dependencies = [
- "fixtures",
- "mediator-core",
- "pki-common",
- "sim-participant",
-]
 
 [[package]]
 name = "fixtures"
 version = "0.1.0"
-dependencies = [
- "pki-common",
-]
 
 [[package]]
 name = "mediator-core"
 version = "0.1.0"
-dependencies = [
- "pki-common",
-]
 
 [[package]]
 name = "mediator-server"
 version = "0.1.0"
-dependencies = [
- "mediator-core",
- "pki-common",
-]
 
 [[package]]
 name = "pki-common"
@@ -41,6 +25,3 @@ version = "0.1.0"
 [[package]]
 name = "sim-participant"
 version = "0.1.0"
-dependencies = [
- "pki-common",
-]

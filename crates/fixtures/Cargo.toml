@@ -4,6 +4,3 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-
-[dependencies]
-pki-common = { version = "0.1.0", path = "../pki-common" }
