@@ -25,7 +25,7 @@ mod tests {
 
     #[test]
     fn oid_displays_dotted() {
-        let oid = Oid(vec![2, 3, 4]);
-        assert_eq!(oid.to_string(), "2.3.4");
+        let oid = Oid(vec![2, 25, 3]);
+        assert_eq!(oid.to_string(), "2.25.3");
     }
 }
