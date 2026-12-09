@@ -6,3 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+time = "0.3"
+rustls-pki-types = { workspace = true }
+
+[dev-dependencies]
+x509-parser = { version = "0.18", features = ["verify-aws"] }
