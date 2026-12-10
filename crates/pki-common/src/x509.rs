@@ -106,6 +106,8 @@ pub struct EndEntitySpec<'a> {
     pub not_before: SystemTime,
     /// Length of validity, starting at `not_before`.
     pub validity: Duration,
+    /// URIs of the CRL distribution point.
+    pub crl_distribution_point_uris: &'a [&'a str],
 }
 
 /// Issues an end-entity certificate for the public key `spki_der`, signed by
@@ -154,6 +156,16 @@ pub fn issue_certificate(
     params.serial_number = Some(spec.serial_number.into());
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
 
+    if !spec.crl_distribution_point_uris.is_empty() {
+        params.crl_distribution_points = vec![rcgen::CrlDistributionPoint {
+            uris: spec
+                .crl_distribution_point_uris
+                .iter()
+                .map(|uri| uri.to_string())
+                .collect(),
+        }];
+    }
+
     params
         .signed_by(&public_key, &issuer)
         .map(CertificateDer::from)
@@ -166,7 +178,9 @@ mod tests {
     use super::*;
     use ::time::OffsetDateTime;
     use rcgen::PublicKeyData;
-    use x509_parser::{num_bigint::BigUint, prelude::*};
+    use x509_parser::{
+        num_bigint::BigUint, oid_registry::OID_X509_EXT_CRL_DISTRIBUTION_POINTS, prelude::*,
+    };
 
     const TEST_COMMON_NAME: &str = "Test Device 1";
     const TEST_SERIAL: u64 = 42;
@@ -181,6 +195,8 @@ mod tests {
     fn test_ekus() -> [Oid; 2] {
         [Oid(vec![2, 25, 1]), Oid(vec![2, 25, 2])]
     }
+
+    const TEST_CRL_URIS: &[&str] = &["http://mediator.local/crl", "http://backup.local/crl"];
 
     fn generate_root_ca_spec() -> RootCaSpec<'static> {
         RootCaSpec {
@@ -210,6 +226,7 @@ mod tests {
             serial_number: TEST_SERIAL,
             not_before: test_end_entity_not_before(),
             validity: TEST_END_ENTITY_VALIDITY,
+            crl_distribution_point_uris: TEST_CRL_URIS,
         };
         let spki_der = generate_key_pair(KeyAlgorithm::EcdsaP256)
             .expect("failed generating key pair for end certificate")
@@ -351,5 +368,39 @@ mod tests {
 
         assert_eq!(not_before, spec_not_before);
         assert_eq!(not_after, spec_not_after);
+    }
+
+    #[test]
+    fn end_entity_has_crl_distribution_point() {
+        let (end_entity_der, _) = issue_test_certificate();
+        let (_, cert) =
+            X509Certificate::from_der(&end_entity_der).expect("failed parsing end entity der");
+
+        let extension = cert
+            .get_extension_unique(&OID_X509_EXT_CRL_DISTRIBUTION_POINTS)
+            .expect("crl distribution points extension duplicate or unparsable")
+            .expect("no crl distribution points provided")
+            .parsed_extension();
+        let points = match extension {
+            ParsedExtension::CRLDistributionPoints(dst_points) => dst_points,
+            _ => panic!("unexpected extension type"),
+        };
+        let [point] = points.as_slice() else {
+            panic!("expected exactly one distribution point")
+        };
+        let Some(DistributionPointName::FullName(names)) = &point.distribution_point else {
+            panic!("distribution point has no full name");
+        };
+
+        assert_eq!(
+            names
+                .iter()
+                .filter_map(|name| match name {
+                    GeneralName::URI(uri) => Some(*uri),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            TEST_CRL_URIS
+        );
     }
 }
