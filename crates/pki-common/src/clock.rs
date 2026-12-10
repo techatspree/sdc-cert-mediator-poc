@@ -9,14 +9,17 @@ use std::time::{Duration, SystemTime};
 
 /// Provides an abstraction over a source of time.
 ///
-/// Implementations must:
-/// - Implement `Debug` for diagnostic output.
-/// - Implement `Send` to allow ownership transfer between threads.
-/// - Implement `Sync` to allow safe shared access across threads.
+/// Components hold a clock as `Arc<dyn Clock>`, so one clock can be shared
+/// across threads and async tasks. Implementations must therefore be:
+/// - `Debug` for diagnostic output,
+/// - `Send` to allow ownership transfer between threads,
+/// - `Sync` to allow safe shared access across threads.
 pub trait Clock: Debug + Send + Sync {
+    /// Returns the current time of this clock.
     fn now(&self) -> SystemTime;
 }
 
+/// Clock backed by the operating system time, for production use.
 #[derive(Debug)]
 pub struct SystemClock;
 
@@ -26,12 +29,18 @@ impl Clock for SystemClock {
     }
 }
 
+/// Clock that only moves when told to, for tests of time-dependent behaviour
+/// such as certificate expiry.
+///
+/// The time sits behind a `Mutex`, so the clock can be changed through a
+/// shared reference while other components read it via `Arc<dyn Clock>`.
 #[derive(Debug)]
 pub struct ManualClock {
     now: Mutex<SystemTime>,
 }
 
 impl ManualClock {
+    /// Creates a clock that stands at `init_time`.
     pub fn new(init_time: SystemTime) -> Self {
         Self {
             now: Mutex::new(init_time),

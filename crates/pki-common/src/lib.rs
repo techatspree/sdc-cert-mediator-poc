@@ -1,3 +1,5 @@
+//! Shared PKI building blocks for the SDC certificate mediator prototype.
+
 mod clock;
 mod csr;
 mod oid;

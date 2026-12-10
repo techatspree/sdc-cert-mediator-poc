@@ -1,3 +1,8 @@
+//! Key generation and issuance of X.509 certificates (RFC 5280).
+//!
+//! The certificate hierarchy is single-level: a root CA issues end-entity
+//! certificates directly, without intermediate CAs.
+
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, Error, ExtendedKeyUsagePurpose,
     IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SignatureAlgorithm,
@@ -7,18 +12,30 @@ use std::time::{Duration, SystemTime};
 
 use crate::Oid;
 
+/// Supported key and signature algorithms.
+///
+/// The enum keeps `rcgen`'s algorithm types out of the public API and is the
+/// single place to add further algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAlgorithm {
+    /// ECDSA on the NIST P-256 curve with SHA-256.
     EcdsaP256,
 }
 
+/// Content of a self-signed root CA certificate created by [`create_root_ca`].
 pub struct RootCaSpec<'a> {
+    /// Subject country, two-letter code.
     pub country: &'a str,
+    /// Subject organization.
     pub organization: &'a str,
+    /// Subject common name.
     pub common_name: &'a str,
+    /// Start of validity. X.509 stores whole seconds, fractions are dropped.
     pub not_before: SystemTime,
+    /// Length of validity, starting at `not_before`.
     pub validity: Duration,
 }
+
 impl KeyAlgorithm {
     fn to_rcgen_algorithm(self) -> &'static SignatureAlgorithm {
         match self {
@@ -31,13 +48,23 @@ pub fn generate_key_pair(algorithm: KeyAlgorithm) -> Result<KeyPair, Error> {
     KeyPair::generate_for(algorithm.to_rcgen_algorithm())
 }
 
+/// Creates a self-signed root CA certificate for `root_ca_spec`.
+///
+/// The certificate is marked as CA (critical basic constraints) and may only
+/// sign certificates and CRLs (critical key usage `keyCertSign`, `cRLSign`).
+/// The serial number is derived by `rcgen` from the public key.
+///
+/// # Errors
+///
+/// Returns the `rcgen` error if encoding or signing fails.
 pub fn create_root_ca(
     root_ca_spec: &RootCaSpec,
     key_pair: &KeyPair,
 ) -> Result<CertificateDer<'static>, Error> {
     let mut params = CertificateParams::default();
 
-    params.distinguished_name = DistinguishedName::new(); // removes rcgen default CN
+    // rcgen's default subject contains the CN "rcgen self signed cert"
+    params.distinguished_name = DistinguishedName::new();
     params
         .distinguished_name
         .push(DnType::CountryName, root_ca_spec.country.to_string());
@@ -63,14 +90,31 @@ pub fn create_root_ca(
     params.self_signed(key_pair).map(CertificateDer::from)
 }
 
+/// Content of an end-entity certificate issued by [`issue_certificate`].
+///
+/// All values are chosen by the issuer. Requested values from a CSR are only
+/// copied here after the caller has decided to grant them.
 pub struct EndEntitySpec<'a> {
+    /// Subject common name, the identity of the certificate holder.
     pub common_name: &'a str,
+    /// Extended key usages to grant.
     pub extended_key_usages: &'a [Oid],
+    /// Serial number, which must be unique per issuing CA (RFC 5280,
+    /// section 4.1.2.2). Assigning it is the caller's responsibility.
     pub serial_number: u64,
+    /// Start of validity. X.509 stores whole seconds, fractions are dropped.
     pub not_before: SystemTime,
+    /// Length of validity, starting at `not_before`.
     pub validity: Duration,
 }
 
+/// Issues an end-entity certificate for the public key `spki_der`, signed by
+/// the CA certificate `ca_cert` with its key `signing_key`.
+///
+/// # Errors
+///
+/// Returns the `rcgen` error if `spki_der` or `ca_cert` cannot be parsed, or
+/// if encoding or signing fails.
 pub fn issue_certificate(
     spec: &EndEntitySpec,
     spki_der: &[u8],
@@ -82,7 +126,8 @@ pub fn issue_certificate(
 
     let mut params = CertificateParams::default();
 
-    params.distinguished_name = DistinguishedName::new(); // removes rcgen default CN
+    // rcgen's default subject contains the CN "rcgen self signed cert"
+    params.distinguished_name = DistinguishedName::new();
     params
         .distinguished_name
         .push(DnType::CommonName, spec.common_name);
@@ -90,6 +135,8 @@ pub fn issue_certificate(
     params.not_before = time::OffsetDateTime::from(spec.not_before);
     params.not_after = time::OffsetDateTime::from(spec.not_before + spec.validity);
 
+    // Writes basic constraints with cA=FALSE instead of omitting them, so the
+    // certificate states explicitly that it is no CA.
     params.is_ca = IsCa::ExplicitNoCa;
     params.extended_key_usages = spec
         .extended_key_usages
@@ -97,7 +144,13 @@ pub fn issue_certificate(
         .map(Oid::to_rcgen_eku)
         .collect::<Vec<ExtendedKeyUsagePurpose>>();
 
+    // RFC 5280 (section 4.2.1.1) requires the authority key identifier in all
+    // certificates except self-signed CA certificates. rcgen omits it by
+    // default.
     params.use_authority_key_identifier_extension = true;
+    // Set explicitly: by default rcgen derives the serial from a hash of the
+    // public key. A renewal with the same key would then repeat the serial,
+    // which violates RFC 5280 and makes revocation by serial ambiguous.
     params.serial_number = Some(spec.serial_number.into());
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
 
@@ -274,8 +327,7 @@ mod tests {
         let (end_entity_der, root_der) = issue_test_certificate();
         let (_, end_entity_cert) =
             X509Certificate::from_der(&end_entity_der).expect("failed parsing end entity der");
-        let (_, root_cert) =
-            X509Certificate::from_der(&root_der).expect("failed parsing root der");
+        let (_, root_cert) = X509Certificate::from_der(&root_der).expect("failed parsing root der");
 
         assert_eq!(
             end_entity_cert.issuer().to_string(),
