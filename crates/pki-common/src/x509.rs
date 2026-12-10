@@ -1,9 +1,11 @@
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, Error, IsCa, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SignatureAlgorithm,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, Error, ExtendedKeyUsagePurpose,
+    IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SignatureAlgorithm,
 };
 use rustls_pki_types::CertificateDer;
 use std::time::{Duration, SystemTime};
+
+use crate::Oid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAlgorithm {
@@ -59,6 +61,49 @@ pub fn create_root_ca(
 
     // Self-sign certificate
     params.self_signed(key_pair).map(CertificateDer::from)
+}
+
+pub struct EndEntitySpec<'a> {
+    pub common_name: &'a str,
+    pub extended_key_usages: &'a [Oid],
+    pub serial_number: u64,
+    pub not_before: SystemTime,
+    pub validity: Duration,
+}
+
+pub fn issue_certificate(
+    spec: &EndEntitySpec,
+    spki_der: &[u8],
+    ca_cert: &CertificateDer,
+    signing_key: &KeyPair,
+) -> Result<CertificateDer<'static>, Error> {
+    let public_key = rcgen::SubjectPublicKeyInfo::from_der(spki_der)?;
+    let issuer = Issuer::from_ca_cert_der(ca_cert, signing_key)?;
+
+    let mut params = CertificateParams::default();
+
+    params.distinguished_name = DistinguishedName::new(); // removes rcgen default CN
+    params
+        .distinguished_name
+        .push(DnType::CommonName, spec.common_name);
+
+    params.not_before = time::OffsetDateTime::from(spec.not_before);
+    params.not_after = time::OffsetDateTime::from(spec.not_before + spec.validity);
+
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.extended_key_usages = spec
+        .extended_key_usages
+        .iter()
+        .map(Oid::to_rcgen_eku)
+        .collect::<Vec<ExtendedKeyUsagePurpose>>();
+
+    params.use_authority_key_identifier_extension = true;
+    params.serial_number = Some(spec.serial_number.into());
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+
+    params
+        .signed_by(&public_key, &issuer)
+        .map(CertificateDer::from)
 }
 
 #[cfg(test)]

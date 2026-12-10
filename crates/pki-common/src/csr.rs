@@ -1,7 +1,10 @@
 use rcgen::{CertificateParams, DistinguishedName, DnType, Error, KeyPair};
 use rustls_pki_types::CertificateSigningRequestDer;
 use x509_parser::{
-    asn1_rs::FromDer, certification_request::X509CertificationRequest, extensions::ParsedExtension,
+    asn1_rs::{FromDer, Oid as Asn1Oid},
+    certification_request::X509CertificationRequest,
+    cri_attributes::ParsedCriAttribute,
+    oid_registry::OID_X509_EXT_EXTENDED_KEY_USAGE,
 };
 
 use crate::Oid;
@@ -44,13 +47,18 @@ pub enum CsrError {
 
 impl std::fmt::Display for CsrError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let string = "";
-        write!(f, "{}", string)
+        match self {
+            Self::InvalidSignature => write!(f, "Invalid CSR signature"),
+            Self::MissingCommonName => write!(f, "Missing common name"),
+            Self::AmbiguousCommonName => write!(f, "Ambiguous common name"),
+            Self::Malformed => write!(f, "Malformed CSR"),
+        }
     }
 }
 
 impl std::error::Error for CsrError {}
 
+#[derive(Debug)]
 pub struct ParsedCsr {
     pub common_name: String,
     pub requested_extended_key_usages: Vec<Oid>,
@@ -58,9 +66,14 @@ pub struct ParsedCsr {
 }
 
 pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrError> {
-    let (rest, csr) = X509CertificationRequest::from_der(csr).expect("parsing csr failed");
-    assert!(rest.is_empty());
-    csr.verify_signature().expect("csr signature invalid");
+    let (rest, csr) = X509CertificationRequest::from_der(csr).map_err(|_| CsrError::Malformed)?;
+
+    if !rest.is_empty() {
+        return Err(CsrError::Malformed);
+    }
+
+    csr.verify_signature()
+        .map_err(|_| CsrError::InvalidSignature)?;
 
     let csr_cns = csr
         .certification_request_info
@@ -70,49 +83,56 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
         .collect::<Result<Vec<&str>, _>>()
         .map_err(|_| CsrError::Malformed)?;
 
-    // throw error, if no or multiple common names were provided
+    // exactly one CN is required
     let common_name = match csr_cns.as_slice() {
         [] => return Err(CsrError::MissingCommonName),
         [cn] => cn.to_string(),
         _ => return Err(CsrError::AmbiguousCommonName),
     };
 
-    let eku_extension = csr.requested_extensions().and_then(|mut extensions| {
-        extensions.find_map(|ext| match ext {
-            ParsedExtension::ExtendedKeyUsage(ext) => Some(ext),
+    let eku_extensions = csr
+        .certification_request_info
+        .iter_attributes()
+        .filter_map(|attr| match attr.parsed_attribute() {
+            ParsedCriAttribute::ExtensionRequest(ext) => Some(ext),
             _ => None,
         })
-    });
+        .flat_map(|req| req.extensions.iter())
+        .filter(|ext| ext.oid == OID_X509_EXT_EXTENDED_KEY_USAGE)
+        .collect::<Vec<_>>();
 
-    let requested_extended_key_usages = match eku_extension {
-        None => Vec::<Oid>::new(),
-        Some(ext) => ext
-            .other
-            .iter()
-            .map(|oid| oid.iter().map(|arcs| Oid(arcs.collect())))
-            .collect::<Option<Vec<Oid>>>()
-            .ok_or(CsrError::Malformed)?,
-    };
+    let requested_extended_key_usages = match eku_extensions.as_slice() {
+        [] => Vec::new(),
+        [ext] => {
+            let (rest, oids) =
+                Vec::<Asn1Oid>::from_der(ext.value).map_err(|_| CsrError::Malformed)?;
+            if !rest.is_empty() {
+                return Err(CsrError::Malformed);
+            }
+            oids
+        }
+        _ => return Err(CsrError::Malformed),
+    }
+    .iter()
+    .map(|oid| oid.iter().map(|arcs| Oid(arcs.collect())))
+    .collect::<Option<Vec<Oid>>>()
+    .ok_or(CsrError::Malformed)?;
 
     let public_key_der = csr.certification_request_info.subject_pki.raw.to_vec();
 
     Ok(ParsedCsr {
         common_name,
         requested_extended_key_usages,
-        public_key_der
+        public_key_der,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use x509_parser::{
-        asn1_rs::FromDer, certification_request::X509CertificationRequest,
-        extensions::ParsedExtension,
-    };
-
-    use crate::generate_key_pair;
+    use x509_parser::extensions::ParsedExtension;
 
     use super::*;
+    use crate::generate_key_pair;
 
     fn test_ekus() -> [Oid; 2] {
         [Oid(vec![2, 25, 1]), Oid(vec![2, 25, 2])]
