@@ -129,8 +129,6 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
 
 #[cfg(test)]
 mod tests {
-    use x509_parser::extensions::ParsedExtension;
-
     use super::*;
     use crate::generate_key_pair;
 
@@ -138,10 +136,12 @@ mod tests {
         [Oid(vec![2, 25, 1]), Oid(vec![2, 25, 2])]
     }
 
-    fn create_certificate_signing_request() -> CertificateSigningRequestDer<'static> {
+    const TEST_COMMON_NAME: &str = "Test Device 1";
+
+    fn create_certificate_signing_request(ekus: &[Oid]) -> CertificateSigningRequestDer<'static> {
         let spec = CsrSpec {
-            common_name: "Test Device 1",
-            extended_key_usages: &test_ekus(),
+            common_name: TEST_COMMON_NAME,
+            extended_key_usages: ekus,
         };
         let key_pair = generate_key_pair(crate::KeyAlgorithm::EcdsaP256)
             .expect("failed to generate keypair for certificate signing request");
@@ -150,40 +150,28 @@ mod tests {
     }
 
     #[test]
-    fn csr_has_expected_subject() {
-        let csr_der: CertificateSigningRequestDer = create_certificate_signing_request();
-        let (_, csr) = X509CertificationRequest::from_der(&csr_der)
-            .expect("certificate signing request parsing failed");
-        assert_eq!(
-            csr.certification_request_info.subject.to_string(),
-            "CN=Test Device 1"
-        );
+    fn parsed_csr_roundtrips() {
+        let csr_der = create_certificate_signing_request(&test_ekus());
+        let parsed = parse_csr(&csr_der).expect("csr could not be parsed");
+        assert_eq!(parsed.common_name, TEST_COMMON_NAME);
+        assert_eq!(parsed.requested_extended_key_usages, test_ekus());
     }
 
     #[test]
-    fn csr_requests_expected_ekus() {
-        let csr_der = create_certificate_signing_request();
-        let (_, csr) = X509CertificationRequest::from_der(&csr_der)
-            .expect("certificate signing request parsing failed");
-        let eku = csr
-            .requested_extensions()
-            .expect("no extensions requested")
-            .find_map(|ext| match ext {
-                ParsedExtension::ExtendedKeyUsage(ext) => Some(ext),
-                _ => None,
-            })
-            .expect("no EKU extension in CSR");
+    fn standard_ekus_are_reported() {
+        let oids = [Oid(vec![2, 25, 1]), Oid(vec![1, 3, 6, 1, 5, 5, 7, 3, 2])];
+        let csr_der = create_certificate_signing_request(&oids);
+        let parsed = parse_csr(&csr_der).expect("failed parsing csr");
+        assert_eq!(parsed.requested_extended_key_usages, oids);
+    }
 
-        let eku_parsed_strings = eku
-            .other
-            .iter()
-            .map(|oid| oid.to_id_string())
-            .collect::<Vec<String>>();
-        let eku_original_strings = test_ekus()
-            .iter()
-            .map(|oid| oid.to_string())
-            .collect::<Vec<String>>();
-
-        assert_eq!(eku_original_strings, eku_parsed_strings)
+    #[test]
+    fn tampered_csr_is_rejected() {
+        let csr_der = create_certificate_signing_request(&test_ekus());
+        let mut bytes = csr_der.to_vec();
+        *bytes.last_mut().unwrap() ^= 0x01;
+        let csr_der_mut = CertificateSigningRequestDer::from(bytes);
+        let parsed_result = parse_csr(&csr_der_mut);
+        assert!(matches!(parsed_result, Err(CsrError::InvalidSignature)))
     }
 }
