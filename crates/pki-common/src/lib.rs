@@ -1,11 +1,13 @@
 //! Shared PKI building blocks for the SDC certificate mediator prototype.
 
 mod clock;
+mod crl;
 mod csr;
 mod oid;
 mod x509;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use crl::{CrlSpec, Revocation, create_crl};
 pub use csr::{CsrError, CsrSpec, ParsedCsr, create_csr, parse_csr};
 pub use oid::Oid;
 pub use x509::{
