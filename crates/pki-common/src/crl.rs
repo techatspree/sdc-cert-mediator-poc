@@ -92,3 +92,64 @@ fn subject_key_identifier(cert: &CertificateDer) -> Result<Vec<u8>, Error> {
         _ => Err(Error::CouldNotParseCertificate),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::UNIX_EPOCH;
+    use x509_parser::revocation_list::CertificateRevocationList;
+
+    use crate::{KeyAlgorithm, RootCaSpec, create_root_ca, generate_key_pair};
+
+    use super::*;
+
+    fn test_time() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_769_904_000)
+    }
+
+    #[test]
+    fn crl_aki_matches_issuer_ski() {
+        let crl_spec = CrlSpec {
+            crl_number: 1,
+            this_update: test_time(),
+            validity: Duration::from_hours(1),
+            revocations: &[],
+        };
+        let root_ca_spec = RootCaSpec {
+            country: "DE",
+            organization: "Test Organization",
+            common_name: "Test Root CA",
+            not_before: test_time(),
+            validity: Duration::from_secs(365 * 24 * 60 * 60),
+        };
+        let signing_key =
+            generate_key_pair(KeyAlgorithm::EcdsaP256).expect("failed generating key pair");
+        let ca_cert =
+            create_root_ca(&root_ca_spec, &signing_key).expect("failed generating ca cert");
+
+        let crl = create_crl(&crl_spec, &ca_cert, &signing_key).expect("failed creating crl");
+        let (_, crl_parsed) =
+            CertificateRevocationList::from_der(&crl).expect("failed parsing the crl");
+
+        let aki = crl_parsed
+            .extensions()
+            .iter()
+            .find_map(|aki| match aki.parsed_extension() {
+                ParsedExtension::AuthorityKeyIdentifier(aki) => Some(aki),
+                _ => None,
+            })
+            .expect("CRL has no AKI");
+
+        let (_, ca_cert_parsed) =
+            X509Certificate::from_der(&ca_cert).expect("failed parsing ca certificate");
+        let ski = ca_cert_parsed
+            .extensions()
+            .iter()
+            .find_map(|ski| match ski.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(ski) => Some(ski),
+                _ => None,
+            })
+            .expect("ca cert has no SKI");
+
+        assert_eq!(aki.key_identifier.as_ref().map(|k| k.0), Some(ski.0));
+    }
+}
