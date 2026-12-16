@@ -10,6 +10,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use crl::{CrlSpec, Revocation, create_crl};
 pub use csr::{CsrError, CsrSpec, ParsedCsr, create_csr, parse_csr};
 pub use oid::Oid;
+pub use rcgen::{KeyPair, PublicKeyData};
 pub use x509::{
     EndEntitySpec, KeyAlgorithm, RootCaSpec, create_root_ca, generate_key_pair, issue_certificate,
 };
