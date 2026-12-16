@@ -1,3 +1,6 @@
+//! Domain logic of the mediator. Every decision is made here, `store` only
+//! persists its results.
+
 use std::time::Duration;
 
 use pki_common::{Clock, KeyPair, RootCaSpec, create_root_ca, generate_key_pair};
@@ -5,28 +8,38 @@ use rustls_pki_types::CertificateDer;
 
 use crate::store::{Store, StoreError};
 
+/// Settings for creating the mediator root on first start.
 pub struct MediatorRootConfig {
+    /// Subject organization, typically the operating hospital.
     pub organization: String,
+    /// Subject common name of the mediator root.
     pub common_name: String,
+    /// Validity of the mediator root, starting at creation time.
     pub validity: Duration,
 }
 
+/// The mediator's own root CA, which signs all SDC certificates and CRLs.
 pub struct MediatorRoot {
+    /// The self-signed root certificate.
     pub certificate: CertificateDer<'static>,
+    /// The root's private key.
     pub key_pair: KeyPair,
 }
 
+/// Reasons why a decision could not be carried out.
 #[derive(Debug)]
 pub enum DecisionError {
+    /// Reading or writing the persisted state failed.
     Store(StoreError),
+    /// Generating a key or signing failed.
     Pki(pki_common::Error),
 }
 
 impl std::fmt::Display for DecisionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Store(error) => write!(f, "store error: {error}"),
-            Self::Pki(error) => write!(f, "pki error: {error}"),
+            Self::Store(_) => write!(f, "store error"),
+            Self::Pki(_) => write!(f, "pki error"),
         }
     }
 }
@@ -52,7 +65,19 @@ impl From<pki_common::Error> for DecisionError {
     }
 }
 
-pub fn load_or_create_mediator(
+/// Returns the mediator root, creating it on first start.
+///
+/// If the store holds a root, it is loaded unchanged. Otherwise a new ECDSA
+/// P-256 key and a self-signed root valid from `clock.now()` are created and
+/// persisted, so every later start reuses the same root and the SDC
+/// certificates issued under it stay valid.
+///
+/// # Errors
+///
+/// Returns [`DecisionError::Store`] if the persisted state cannot be read or
+/// written, including an inconsistent state (certificate without key or vice
+/// versa), and [`DecisionError::Pki`] if key generation or signing fails.
+pub fn load_or_create_mediator_root(
     store: &Store,
     clock: &dyn Clock,
     config: &MediatorRootConfig,
@@ -81,5 +106,13 @@ pub fn load_or_create_mediator(
                 key_pair,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn root_survives_restart() {
+        todo!()
     }
 }

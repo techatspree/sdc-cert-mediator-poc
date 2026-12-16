@@ -1,3 +1,9 @@
+//! Persistence of the mediator state: SQLite for certificates and lists,
+//! PEM files in the data directory for private keys.
+//!
+//! Keys are stored unencrypted. This is a simplification of the proof of
+//! concept and not suitable for production use.
+
 use std::{
     fs::OpenOptions,
     io::Write,
@@ -9,20 +15,29 @@ use pki_common::KeyPair;
 use rusqlite::{Connection, OptionalExtension};
 use rustls_pki_types::CertificateDer;
 
+/// Reasons why reading or writing the persisted state failed.
 #[derive(Debug)]
 pub enum StoreError {
+    /// The SQLite database returned an error.
     Sqlite(rusqlite::Error),
+    /// A file in the data directory could not be read or written.
     Io(std::io::Error),
+    /// A stored private key could not be parsed.
     Key(pki_common::Error),
+    /// Data that belongs together is only partly present, e.g. a certificate
+    /// without its key.
     Inconsistent(&'static str),
 }
 
+// Display names only this layer's failure. The underlying error is exposed
+// through `source()`, so a report that walks the chain shows it exactly once.
+// `DecisionError` follows the same convention.
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Sqlite(error) => write!(f, "database error: {error}"),
-            Self::Io(error) => write!(f, "io error: {error}"),
-            Self::Key(error) => write!(f, "key error: {error}"),
+            Self::Sqlite(_) => write!(f, "database error"),
+            Self::Io(_) => write!(f, "io error"),
+            Self::Key(_) => write!(f, "key error"),
             Self::Inconsistent(msg) => write!(f, "inconsistency error: {msg}"),
         }
     }
@@ -57,6 +72,7 @@ impl From<pki_common::Error> for StoreError {
     }
 }
 
+/// Access to the persisted state in one data directory.
 pub struct Store {
     conn: Connection,
     data_dir: PathBuf,
@@ -65,6 +81,13 @@ pub struct Store {
 impl Store {
     const PEM_FILE_NAME: &str = "mediator-root.key.pem";
 
+    /// Opens the store in `data_dir`, creating the directory, the database
+    /// and its tables if they do not exist yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be created or the database
+    /// cannot be opened or initialised.
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
         std::fs::create_dir_all(data_dir)?;
         let conn = Connection::open(data_dir.join("mediator.db"))?;
@@ -82,6 +105,18 @@ impl Store {
         })
     }
 
+    /// Persists the mediator root: the key as a PEM file readable only by the
+    /// owner, the certificate in the database.
+    ///
+    /// The key is written first. If saving is interrupted in between, a key
+    /// without certificate remains, which [`Store::load_mediator_root`]
+    /// reports as inconsistent. The reverse order could leave a certificate
+    /// whose key is lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a key file already exists, so an existing key is
+    /// never overwritten, or if writing the file or the database fails.
     pub fn save_mediator_root(
         &self,
         certificate: &CertificateDer,
@@ -105,6 +140,12 @@ impl Store {
         Ok(())
     }
 
+    /// Loads the mediator root, or `None` if none has been saved yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Inconsistent`] if only the certificate or only
+    /// the key is present, and other variants if reading or parsing fails.
     pub fn load_mediator_root(
         &self,
     ) -> Result<Option<(CertificateDer<'static>, KeyPair)>, StoreError> {
@@ -135,5 +176,24 @@ impl Store {
                 "key file without mediator root certificate",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn empty_store_has_no_root() {
+        todo!()
+    }
+
+    #[test]
+    fn saved_root_roundtrips() {
+        todo!()
+    }
+
+    #[test]
+    fn certificate_without_key_is_inconsistent() {
+        todo!()
     }
 }
