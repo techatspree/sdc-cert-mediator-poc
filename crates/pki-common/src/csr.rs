@@ -16,8 +16,12 @@ use x509_parser::{
 
 use crate::Oid;
 
+/// Contents of a certificate signing request created by [`create_csr`].
 pub struct CsrSpec<'a> {
+    /// Device identity, written as the only attribute of the subject (CN).
     pub common_name: &'a str,
+    /// Extended key usages the requester asks for. The CA decides which of
+    /// them it actually grants.
     pub extended_key_usages: &'a [Oid],
 }
 
@@ -149,7 +153,7 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
 
     // A duplicate extension is rejected, as RFC 5280 (section 4.2) forbids
     // more than one instance of an extension in a certificate.
-    let requested_extended_key_usages = match eku_extensions.as_slice() {
+    let asn1_oids: Vec<Asn1Oid> = match eku_extensions.as_slice() {
         [] => Vec::new(),
         [ext] => {
             let (rest, oids) =
@@ -160,11 +164,12 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
             oids
         }
         _ => return Err(CsrError::Malformed),
-    }
-    .iter()
-    .map(|oid| oid.iter().map(|arcs| Oid(arcs.collect())))
-    .collect::<Option<Vec<Oid>>>()
-    .ok_or(CsrError::Malformed)?;
+    };
+
+    let requested_extended_key_usages = asn1_oids
+        .iter()
+        .map(to_oid)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let public_key_der = csr.certification_request_info.subject_pki.raw.to_vec();
 
@@ -175,13 +180,22 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
     })
 }
 
+fn to_oid(asn1_oid: &Asn1Oid) -> Result<Oid, CsrError> {
+    // `iter` returns `None` if an arc does not fit into `u64`.
+    let arcs: Vec<u64> = asn1_oid.iter().ok_or(CsrError::Malformed)?.collect();
+    Oid::new(arcs).map_err(|_| CsrError::Malformed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::generate_key_pair;
 
     fn test_ekus() -> [Oid; 2] {
-        [Oid(vec![2, 25, 1]), Oid(vec![2, 25, 2])]
+        [
+            Oid::new(vec![2, 25, 1]).expect("failed generating oid"),
+            Oid::new(vec![2, 25, 2]).expect("failed generating oid"),
+        ]
     }
 
     const TEST_COMMON_NAME: &str = "Test Device 1";
@@ -209,7 +223,10 @@ mod tests {
     fn standard_ekus_are_reported() {
         // id-kp-clientAuth: x509-parser reports standard EKUs as booleans, not
         // in `other`, so this checks that parse_csr does not drop them
-        let oids = [Oid(vec![2, 25, 1]), Oid(vec![1, 3, 6, 1, 5, 5, 7, 3, 2])];
+        let oids = [
+            Oid::new(vec![2, 25, 1]).expect("failed generating oid"),
+            Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2]).expect("failed generating oid"),
+        ];
         let csr_der = create_certificate_signing_request(&oids);
         let parsed = parse_csr(&csr_der).expect("failed parsing csr");
         assert_eq!(parsed.requested_extended_key_usages, oids);

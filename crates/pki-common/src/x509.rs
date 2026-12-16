@@ -44,6 +44,11 @@ impl KeyAlgorithm {
     }
 }
 
+/// Generates a new key pair for `algorithm`.
+///
+/// # Errors
+///
+/// Returns an error if the crypto provider fails to generate the key.
 pub fn generate_key_pair(algorithm: KeyAlgorithm) -> Result<KeyPair, Error> {
     KeyPair::generate_for(algorithm.to_rcgen_algorithm())
 }
@@ -193,7 +198,10 @@ mod tests {
     }
 
     fn test_ekus() -> [Oid; 2] {
-        [Oid(vec![2, 25, 1]), Oid(vec![2, 25, 2])]
+        [
+            Oid::new(vec![2, 25, 1]).expect("failed generating oid"),
+            Oid::new(vec![2, 25, 2]).expect("failed generating oid"),
+        ]
     }
 
     const TEST_CRL_URIS: &[&str] = &["http://mediator.local/crl", "http://backup.local/crl"];

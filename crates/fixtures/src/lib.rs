@@ -22,12 +22,12 @@ use rustls_pki_types::{CertificateDer, CertificateRevocationListDer};
 /// `2.25` instead of the IEEE 11073 arc so it does not claim foreign number
 /// space. The mediator receives the same value through its configuration.
 pub fn enrollment_oid() -> Oid {
-    Oid(vec![2, 25, 1000])
+    Oid::new(vec![2, 25, 1000]).expect("enrollment OID constant should be valid")
 }
 
 /// `id-kp-clientAuth` (RFC 5280, 4.2.1.12), used for admin certificates.
 pub fn client_auth_oid() -> Oid {
-    Oid(vec![1, 3, 6, 1, 5, 5, 7, 3, 2])
+    Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2]).expect("client auth OID constant should be valid")
 }
 
 /// An issued end-entity certificate together with its private key.
@@ -162,7 +162,6 @@ impl TestCa {
 }
 
 #[cfg(test)]
-
 mod tests {
     use std::time::UNIX_EPOCH;
 

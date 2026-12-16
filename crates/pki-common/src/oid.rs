@@ -2,19 +2,12 @@
 
 /// An object identifier, stored as its sequence of arcs.
 ///
-/// `Oid(vec![1, 3, 6, 1, 5, 5, 7, 3, 2])` is `1.3.6.1.5.5.7.3.2`.
+/// `Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2])` is `1.3.6.1.5.5.7.3.2`.
 ///
 /// This newtype keeps the OID types of `rcgen` and `x509-parser` out of the
 /// public API, so callers do not depend on either library.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Oid(pub Vec<u64>);
-
-impl Oid {
-    /// Converts the OID into an `rcgen` extended key usage.
-    pub(crate) fn to_rcgen_eku(&self) -> rcgen::ExtendedKeyUsagePurpose {
-        rcgen::ExtendedKeyUsagePurpose::Other(self.0.clone())
-    }
-}
+pub struct Oid(Vec<u64>);
 
 /// Formats the OID in dotted notation, e.g. `2.25.3`.
 impl std::fmt::Display for Oid {
@@ -29,13 +22,130 @@ impl std::fmt::Display for Oid {
     }
 }
 
+impl Oid {
+    /// Creates an OID from its arcs after checking the structural rules of
+    /// X.690 (8.19.4), so an invalid OID is rejected here instead of failing
+    /// later when it is DER-encoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`OidError`] if there are fewer than two arcs, the first arc
+    /// is greater than 2, or the first arc is 0 or 1 and the second is 40 or
+    /// greater.
+    pub fn new(arcs: Vec<u64>) -> Result<Self, OidError> {
+        let [first, second, ..] = arcs.as_slice() else {
+            return Err(OidError::TooFewArcs { count: arcs.len() });
+        };
+
+        if *first > 2 {
+            return Err(OidError::InvalidFirstArc { arc: *first });
+        }
+        if *first <= 1 && *second >= 40 {
+            return Err(OidError::InvalidSecondArc {
+                first: *first,
+                second: *second,
+            });
+        }
+        Ok(Oid(arcs))
+    }
+
+    /// Converts the OID into an `rcgen` extended key usage.
+    pub(crate) fn to_rcgen_eku(&self) -> rcgen::ExtendedKeyUsagePurpose {
+        rcgen::ExtendedKeyUsagePurpose::Other(self.0.clone())
+    }
+}
+
+/// Reasons why [`Oid::new`] rejects a u64 vector for Oid creation.
+#[derive(Debug)]
+pub enum OidError {
+    /// Fewer than two arcs were given.
+    TooFewArcs {
+        /// Number of arcs given.
+        count: usize,
+    },
+    /// The first arc is greater than 2.
+    InvalidFirstArc {
+        /// The rejected first arc.
+        arc: u64,
+    },
+    /// The first arc is 0 or 1 and the second arc is 40 or greater.
+    InvalidSecondArc {
+        /// The first arc.
+        first: u64,
+        /// The rejected second arc.
+        second: u64,
+    },
+}
+
+impl std::fmt::Display for OidError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooFewArcs { count } => write!(f, "an OID needs at least two arcs, got {count}"),
+            Self::InvalidFirstArc { arc } => {
+                write!(f, "the first arc of an OID must be 0, 1 or 2, got {arc}")
+            }
+            Self::InvalidSecondArc { first, second } => write!(
+                f,
+                "the second arc of an OID must be less than 40 when the first arc is {first}, got {second}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OidError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn oid_displays_dotted() {
-        let oid = Oid(vec![2, 25, 3]);
+        let oid = Oid::new(vec![2, 25, 3]).expect("valid OID");
         assert_eq!(oid.to_string(), "2.25.3");
+    }
+
+    #[test]
+    fn oid_rejects_too_few_arcs() {
+        assert!(matches!(
+            Oid::new(vec![]),
+            Err(OidError::TooFewArcs { count: 0 })
+        ));
+        assert!(matches!(
+            Oid::new(vec![2]),
+            Err(OidError::TooFewArcs { count: 1 })
+        ));
+    }
+
+    #[test]
+    fn oid_rejects_first_arc_above_two() {
+        assert!(matches!(
+            Oid::new(vec![3, 1]),
+            Err(OidError::InvalidFirstArc { arc: 3 })
+        ));
+    }
+
+    #[test]
+    fn oid_rejects_second_arc_40_under_0_and_1() {
+        assert!(matches!(
+            Oid::new(vec![1, 40]),
+            Err(OidError::InvalidSecondArc {
+                first: 1,
+                second: 40
+            })
+        ));
+        assert!(matches!(
+            Oid::new(vec![0, 40]),
+            Err(OidError::InvalidSecondArc {
+                first: 0,
+                second: 40
+            })
+        ));
+        // 39 is the last allowed value below 0 and 1
+        assert!(Oid::new(vec![1, 39]).is_ok());
+    }
+
+    #[test]
+    fn oid_accepts_large_second_arc_under_2() {
+        assert!(Oid::new(vec![2, 999]).is_ok());
     }
 }

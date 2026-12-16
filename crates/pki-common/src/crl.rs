@@ -119,7 +119,7 @@ mod tests {
             organization: "Test Organization",
             common_name: "Test Root CA",
             not_before: test_time(),
-            validity: Duration::from_secs(365 * 24 * 60 * 60),
+            validity: Duration::from_hours(365 * 24),
         };
         let signing_key =
             generate_key_pair(KeyAlgorithm::EcdsaP256).expect("failed generating key pair");
@@ -133,7 +133,7 @@ mod tests {
         let aki = crl_parsed
             .extensions()
             .iter()
-            .find_map(|aki| match aki.parsed_extension() {
+            .find_map(|ext| match ext.parsed_extension() {
                 ParsedExtension::AuthorityKeyIdentifier(aki) => Some(aki),
                 _ => None,
             })
@@ -144,7 +144,7 @@ mod tests {
         let ski = ca_cert_parsed
             .extensions()
             .iter()
-            .find_map(|ski| match ski.parsed_extension() {
+            .find_map(|ext| match ext.parsed_extension() {
                 ParsedExtension::SubjectKeyIdentifier(ski) => Some(ski),
                 _ => None,
             })
