@@ -7,6 +7,8 @@
 use std::{
     fs::OpenOptions,
     io::Write,
+    // Unix-only: sets file permissions on creation. The prototype runs on
+    // macOS and Linux containers, so no Windows fallback is provided.
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -79,7 +81,7 @@ pub struct Store {
 }
 
 impl Store {
-    const PEM_FILE_NAME: &str = "mediator-root.key.pem";
+    const ROOT_KEY_FILE: &str = "mediator-root.key.pem";
 
     /// Opens the store in `data_dir`, creating the directory, the database
     /// and its tables if they do not exist yet.
@@ -122,7 +124,7 @@ impl Store {
         certificate: &CertificateDer,
         key_pair: &KeyPair,
     ) -> Result<(), StoreError> {
-        let key_path = self.data_dir.join(Self::PEM_FILE_NAME);
+        let key_path = self.data_dir.join(Self::ROOT_KEY_FILE);
 
         let mut file = OpenOptions::new()
             .write(true) // open for writing
@@ -157,7 +159,7 @@ impl Store {
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?;
-        let key_pem = match std::fs::read_to_string(self.data_dir.join(Self::PEM_FILE_NAME)) {
+        let key_pem = match std::fs::read_to_string(self.data_dir.join(Self::ROOT_KEY_FILE)) {
             Ok(pem) => Some(pem),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
@@ -181,19 +183,104 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use pki_common::{RootCaSpec, create_root_ca, generate_key_pair};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn test_time() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_769_904_000)
+    }
+
+    fn test_root() -> (CertificateDer<'static>, KeyPair) {
+        let root_ca_spec = RootCaSpec {
+            country: "DE",
+            organization: "Test Organization",
+            common_name: "Test Root CA",
+            not_before: test_time(),
+            validity: Duration::from_hours(365 * 24),
+        };
+
+        let key_pair = generate_key_pair(pki_common::KeyAlgorithm::EcdsaP256)
+            .expect("failed generating key pair");
+        let root_ca_cert = create_root_ca(&root_ca_spec, &key_pair)
+            .expect("failed generating the root ca certificate");
+
+        (root_ca_cert, key_pair)
+    }
+
+    fn test_store() -> (Store, TempDir) {
+        let tmp_dir = tempfile::tempdir().expect("failed to create tempdir");
+        let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        (store, tmp_dir)
+    }
 
     #[test]
     fn empty_store_has_no_root() {
-        todo!()
+        let (store, _tmp_dir) = test_store();
+        assert!(
+            store
+                .load_mediator_root()
+                .expect("failed trying to load the mediator root")
+                .is_none()
+        );
     }
 
     #[test]
     fn saved_root_roundtrips() {
-        todo!()
+        let (root_ca_cert, root_key_pair) = test_root();
+        let (store, _tmp_dir) = test_store();
+
+        store
+            .save_mediator_root(&root_ca_cert, &root_key_pair)
+            .expect("failed saving mediator root");
+
+        let (loaded_cert, loaded_key_pair) = store
+            .load_mediator_root()
+            .expect("failed loading mediator root")
+            .expect("no certificate found");
+
+        assert_eq!(root_ca_cert, loaded_cert);
+        assert_eq!(
+            root_key_pair.serialize_pem(),
+            loaded_key_pair.serialize_pem()
+        );
     }
 
     #[test]
     fn certificate_without_key_is_inconsistent() {
-        todo!()
+        let (root_ca_cert, root_key_pair) = test_root();
+        let (store, tmp_dir) = test_store();
+
+        store
+            .save_mediator_root(&root_ca_cert, &root_key_pair)
+            .expect("failed saving mediator root");
+
+        std::fs::remove_file(tmp_dir.path().join(Store::ROOT_KEY_FILE))
+            .expect("failed deleting the pem file");
+
+        assert!(matches!(
+            store.load_mediator_root(),
+            Err(StoreError::Inconsistent(_))
+        ));
+    }
+
+    #[test]
+    fn key_without_certificate_is_inconsistent() {
+        let (store, tmp_dir) = test_store();
+        let (_, key_pair) = test_root();
+
+        std::fs::write(
+            tmp_dir.path().join(Store::ROOT_KEY_FILE),
+            key_pair.serialize_pem(),
+        )
+        .expect("failed writing key file");
+
+        assert!(matches!(
+            store.load_mediator_root(),
+            Err(StoreError::Inconsistent(_))
+        ));
     }
 }

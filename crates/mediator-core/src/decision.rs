@@ -111,8 +111,35 @@ pub fn load_or_create_mediator_root(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use pki_common::ManualClock;
+    use super::*;
+
+    fn test_time() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_769_904_000)
+    }
+
     #[test]
     fn root_survives_restart() {
-        todo!()
+        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
+        let clock = ManualClock::new(test_time());
+        let config = MediatorRootConfig {
+            organization: "Test Organization".to_string(),
+            common_name: "Test Mediator".to_string(),
+            validity: Duration::from_hours(365 * 24),
+        };
+        let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        let created = load_or_create_mediator_root(&store, &clock, &config)
+            .expect("failed loading or creating mediator root")
+            .certificate;
+
+        drop(store); // closes the database = "shutdown"
+        let store = Store::open(tmp_dir.path()).expect("failed reopening store");
+
+        let loaded = load_or_create_mediator_root(&store, &clock, &config)
+            .expect("failed loading or creating mediator root")
+            .certificate;
+
+        assert_eq!(created, loaded);
     }
 }
