@@ -29,6 +29,8 @@ pub enum StoreError {
     /// Data that belongs together is only partly present, e.g. a certificate
     /// without its key.
     Inconsistent(&'static str),
+    /// An entry that must be unique is already stored.
+    AlreadyExists(String),
 }
 
 // Display names only this layer's failure. The underlying error is exposed
@@ -41,6 +43,7 @@ impl std::fmt::Display for StoreError {
             Self::Io(_) => write!(f, "io error"),
             Self::Key(_) => write!(f, "key error"),
             Self::Inconsistent(msg) => write!(f, "inconsistency error: {msg}"),
+            Self::AlreadyExists(msg) => write!(f, "duplication error: {msg}"),
         }
     }
 }
@@ -51,6 +54,7 @@ impl std::error::Error for StoreError {
             Self::Sqlite(e) => Some(e),
             Self::Io(e) => Some(e),
             Self::Key(e) => Some(e),
+            Self::AlreadyExists(_) => None,
             Self::Inconsistent(_) => None,
         }
     }
@@ -72,6 +76,18 @@ impl From<pki_common::Error> for StoreError {
     fn from(err: pki_common::Error) -> Self {
         StoreError::Key(err)
     }
+}
+
+/// An enrollment root certificate of a manufacturer that the mediator trusts.
+#[derive(PartialEq, Debug)]
+pub struct EnrollmentRoot {
+    /// Identifier assigned on storage. `i64` because SQLite has no unsigned
+    /// integers.
+    pub id: i64,
+    /// Human-readable name, typically the manufacturer.
+    pub label: String,
+    /// The DER-encoded root certificate.
+    pub certificate: CertificateDer<'static>,
 }
 
 /// Access to the persisted state in one data directory.
@@ -98,7 +114,12 @@ impl Store {
             r"CREATE TABLE IF NOT EXISTS mediator_root (
                 id          INTEGER PRIMARY KEY CHECK (id = 1),
                 certificate BLOB NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS enrollment_root (
+            id          INTEGER PRIMARY KEY,
+            label       TEXT NOT NULL,
+            certificate BLOB NOT NULL UNIQUE
+        );",
         )?;
 
         Ok(Self {
@@ -178,6 +199,54 @@ impl Store {
                 "key file without mediator root certificate",
             )),
         }
+    }
+
+    /// Stores an enrollment root certificate and returns its identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] if the same certificate is
+    /// already stored, and [`StoreError::Sqlite`] if writing fails.
+    pub fn add_enrollment_root(
+        &self,
+        label: &str,
+        certificate: &CertificateDer,
+    ) -> Result<i64, StoreError> {
+        match self.conn.execute(
+            "INSERT INTO enrollment_root (label, certificate) VALUES (?1, ?2)",
+            rusqlite::params![label, certificate.as_ref()],
+        ) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::AlreadyExists(format!(
+                    "enrollment root certificate already stored (label: {label})"
+                )))
+            }
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(self.conn.last_insert_rowid()),
+        }
+    }
+
+    /// Returns all stored enrollment root certificates in insertion order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if reading fails.
+    pub fn list_enrollment_roots(&self) -> Result<Vec<EnrollmentRoot>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, label, certificate FROM enrollment_root ORDER BY id")?;
+        let roots = stmt
+            .query_map([], |row| {
+                Ok(EnrollmentRoot {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    certificate: CertificateDer::from(row.get::<_, Vec<u8>>(2)?),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(roots)
     }
 }
 

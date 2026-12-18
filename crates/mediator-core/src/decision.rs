@@ -33,6 +33,8 @@ pub enum DecisionError {
     Store(StoreError),
     /// Generating a key or signing failed.
     Pki(pki_common::Error),
+    /// A certificate could not be parsed as an X.509 trust anchor.
+    InvalidCertificate(webpki::Error),
 }
 
 impl std::fmt::Display for DecisionError {
@@ -40,6 +42,7 @@ impl std::fmt::Display for DecisionError {
         match self {
             Self::Store(_) => write!(f, "store error"),
             Self::Pki(_) => write!(f, "pki error"),
+            Self::InvalidCertificate(_) => write!(f, "invalid certificate error"),
         }
     }
 }
@@ -49,6 +52,7 @@ impl std::error::Error for DecisionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Pki(e) => Some(e),
+            Self::InvalidCertificate(e) => Some(e),
         }
     }
 }
@@ -107,6 +111,29 @@ pub fn load_or_create_mediator_root(
             })
         }
     }
+}
+
+/// Adds `certificate` to the enrollment root certificates the mediator trusts
+/// and returns the identifier under which it is stored.
+///
+/// `label` is a human-readable name, typically the manufacturer.
+///
+/// The certificate is only checked for being parseable as a trust anchor. The
+/// CA flag (basic constraints), the validity period and the origin are not
+/// checked
+///
+/// # Errors
+///
+/// Returns [`DecisionError::InvalidCertificate`] if the certificate cannot be
+/// parsed, and [`DecisionError::Store`] with [`StoreError::AlreadyExists`] if
+/// it is already trusted or with another variant if storing fails.
+pub fn trust_enrollment_root(
+    store: &Store,
+    label: &str,
+    certificate: &CertificateDer,
+) -> Result<i64, DecisionError> {
+    webpki::anchor_from_trusted_cert(certificate).map_err(DecisionError::InvalidCertificate)?;
+    Ok(store.add_enrollment_root(label, certificate)?)
 }
 
 #[cfg(test)]
