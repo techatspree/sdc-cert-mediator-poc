@@ -120,7 +120,8 @@ pub fn load_or_create_mediator_root(
 ///
 /// The certificate is only checked for being parseable as a trust anchor. The
 /// CA flag (basic constraints), the validity period and the origin are not
-/// checked
+/// checked. Checking authenticity is left to the administrator, as in the
+/// OR.NET draft.
 ///
 /// # Errors
 ///
@@ -138,9 +139,14 @@ pub fn trust_enrollment_root(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use pki_common::ManualClock;
+    use crate::store::EnrollmentRoot;
+
     use super::*;
+    use fixtures::TestCa;
+    use pki_common::ManualClock;
+    use std::{
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn test_time() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_769_904_000)
@@ -168,5 +174,76 @@ mod tests {
             .certificate;
 
         assert_eq!(created, loaded);
+    }
+
+    #[test]
+    fn garbage_is_not_trusted() {
+        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
+        let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        assert!(matches!(
+            trust_enrollment_root(
+                &store,
+                "Test Manufacturer",
+                &CertificateDer::from(vec![1, 2, 3])
+            ),
+            Err(DecisionError::InvalidCertificate(_))
+        ));
+        assert!(
+            store
+                .list_enrollment_roots()
+                .expect("failed loading enrollment roots")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn trusted_root_survives_restart() {
+        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
+        let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        let clock = ManualClock::new(test_time());
+
+        let organization_label = "Test Manufacturer";
+        let test_ca = TestCa::new(organization_label, clock.now(), Duration::from_hours(1));
+
+        let test_ca_cert = test_ca.certificate();
+        let created = EnrollmentRoot {
+            certificate: test_ca_cert.clone(),
+            id: trust_enrollment_root(&store, organization_label, &test_ca_cert)
+                .expect("failed trusting certificate"),
+            label: organization_label.to_string(),
+        };
+
+        drop(store); // closes the database = "shutdown"
+
+        let store = Store::open(tmp_dir.path()).expect("failed reopening store");
+        let loaded = store
+            .list_enrollment_roots()
+            .expect("failed loading enrollment roots");
+
+        assert_eq!(loaded, vec![created]);
+    }
+
+    #[test]
+    fn end_entity_certificate_is_accepted() {
+        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
+        let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        let clock = ManualClock::new(test_time());
+
+        let organization_label = "Test Manufacturer";
+        let test_ca = TestCa::new(organization_label, clock.now(), Duration::from_hours(1));
+
+        let credential = test_ca.issue(
+            "Test End Certificate",
+            &[],
+            clock.now(),
+            Duration::from_hours(1),
+        );
+
+        // Accepted by design: the OR.NET draft leaves the authenticity check
+        // to the administrator (R5) and the prototype adds no own
+        // countermeasures (chapter 12). Kept as a visible gap for the abuse
+        // cases.
+        trust_enrollment_root(&store, "End Certificate", &credential.certificate)
+            .expect("trusting certificates should work");
     }
 }

@@ -352,4 +352,57 @@ mod tests {
             Err(StoreError::Inconsistent(_))
         ));
     }
+
+    #[test]
+    fn added_roots_are_listed() {
+        let (root_ca_cert_1, _) = test_root();
+        let (root_ca_cert_2, _) = test_root();
+        let (store, _tmp_dir) = test_store();
+
+        let label_1 = "Test Root Certificate 1";
+        let label_2 = "Test Root Certificate 2";
+
+        let root_1_id = store
+            .add_enrollment_root(label_1, &root_ca_cert_1)
+            .expect("failed adding enrollment root");
+
+        let root_2_id = store
+            .add_enrollment_root(label_2, &root_ca_cert_2)
+            .expect("failed adding enrollment root");
+
+        assert_eq!(
+            store
+                .list_enrollment_roots()
+                .expect("failed getting enrollment roots"),
+            vec![
+                EnrollmentRoot {
+                    certificate: root_ca_cert_1,
+                    id: root_1_id,
+                    label: label_1.to_string()
+                },
+                EnrollmentRoot {
+                    certificate: root_ca_cert_2,
+                    id: root_2_id,
+                    label: label_2.to_string()
+                }
+            ]
+        )
+    }
+
+    #[test]
+    fn duplicate_root_is_rejected() {
+        let (root_ca_cert, _) = test_root();
+        let (store, _tmp_dir) = test_store();
+
+        let test_label = "Test Root Certificate";
+
+        store
+            .add_enrollment_root(test_label, &root_ca_cert)
+            .expect("failed adding enrollment rool");
+
+        assert!(matches!(
+            store.add_enrollment_root(test_label, &root_ca_cert),
+            Err(StoreError::AlreadyExists(_))
+        ));
+    }
 }
