@@ -17,6 +17,8 @@ use pki_common::KeyPair;
 use rusqlite::{Connection, OptionalExtension};
 use rustls_pki_types::CertificateDer;
 
+use crate::audit::AuditRecord;
+
 /// Reasons why reading or writing the persisted state failed.
 #[derive(Debug)]
 pub enum StoreError {
@@ -31,6 +33,8 @@ pub enum StoreError {
     Inconsistent(&'static str),
     /// An entry that must be unique is already stored.
     AlreadyExists(String),
+    /// Serde Logging Tool returned an error.
+    Json(serde_json::Error),
 }
 
 // Display names only this layer's failure. The underlying error is exposed
@@ -44,6 +48,7 @@ impl std::fmt::Display for StoreError {
             Self::Key(_) => write!(f, "key error"),
             Self::Inconsistent(msg) => write!(f, "inconsistency error: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "duplication error: {msg}"),
+            Self::Json(_) => write!(f, "logging error"),
         }
     }
 }
@@ -54,6 +59,7 @@ impl std::error::Error for StoreError {
             Self::Sqlite(e) => Some(e),
             Self::Io(e) => Some(e),
             Self::Key(e) => Some(e),
+            Self::Json(e) => Some(e),
             Self::AlreadyExists(_) => None,
             Self::Inconsistent(_) => None,
         }
@@ -63,6 +69,12 @@ impl std::error::Error for StoreError {
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         StoreError::Sqlite(err)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(err: serde_json::Error) -> Self {
+        StoreError::Json(err)
     }
 }
 
@@ -98,6 +110,7 @@ pub struct Store {
 
 impl Store {
     const ROOT_KEY_FILE: &str = "mediator-root.key.pem";
+    const AUDIT_LOG_FILE: &str = "audit.jsonl";
 
     /// Opens the store in `data_dir`, creating the directory, the database
     /// and its tables if they do not exist yet.
@@ -247,6 +260,30 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(roots)
+    }
+
+    pub fn append_audit(&self, record: &AuditRecord) -> Result<(), StoreError> {
+        let mut log_file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.data_dir.join(Self::AUDIT_LOG_FILE))?;
+        let mut record_string = serde_json::to_string(record)?;
+        record_string.push('\n');
+        log_file.write_all(record_string.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn read_audit_log(&self) -> Result<Vec<AuditRecord>, StoreError> {
+        let buf = match std::fs::read_to_string(self.data_dir.join(Self::AUDIT_LOG_FILE)) {
+            Ok(res) => res,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let result = buf
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(result)
     }
 }
 

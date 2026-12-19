@@ -5,8 +5,12 @@ use std::time::Duration;
 
 use pki_common::{Clock, KeyPair, RootCaSpec, create_root_ca, generate_key_pair};
 use rustls_pki_types::CertificateDer;
+use time::OffsetDateTime;
 
-use crate::store::{Store, StoreError};
+use crate::{
+    audit::{Actor, AuditEvent, AuditRecord},
+    store::{Store, StoreError},
+};
 
 /// Settings for creating the mediator root on first start.
 pub struct MediatorRootConfig {
@@ -74,7 +78,8 @@ impl From<pki_common::Error> for DecisionError {
 /// If the store holds a root, it is loaded unchanged. Otherwise a new ECDSA
 /// P-256 key and a self-signed root valid from `clock.now()` are created and
 /// persisted, so every later start reuses the same root and the SDC
-/// certificates issued under it stay valid.
+/// certificates issued under it stay valid. Creating a root is recorded in
+/// the audit log as [`AuditEvent::MediatorRootCreated`]
 ///
 /// # Errors
 ///
@@ -105,6 +110,12 @@ pub fn load_or_create_mediator_root(
 
             let certificate = create_root_ca(&root_ca_spec, &key_pair)?;
             store.save_mediator_root(&certificate, &key_pair)?;
+            audit(
+                store,
+                clock,
+                Actor::Mediator,
+                AuditEvent::MediatorRootCreated,
+            )?;
             Ok(MediatorRoot {
                 certificate,
                 key_pair,
@@ -123,18 +134,75 @@ pub fn load_or_create_mediator_root(
 /// checked. Checking authenticity is left to the administrator, as in the
 /// OR.NET draft.
 ///
+/// Both outcomes of the decision are recorded in the audit log: acceptance as
+/// [`AuditEvent::EnrollmentRootTrusted`], rejection of an unparseable or
+/// already trusted certificate as [`AuditEvent::EnrollmentRootRejected`].
+/// Operational failures, such as a database error, are no decision and are
+/// only returned. The decision takes effect first and is logged afterwards,
+/// so if logging fails an error is returned although the root is already
+/// trusted.
+///
 /// # Errors
 ///
 /// Returns [`DecisionError::InvalidCertificate`] if the certificate cannot be
 /// parsed, and [`DecisionError::Store`] with [`StoreError::AlreadyExists`] if
-/// it is already trusted or with another variant if storing fails.
+/// it is already trusted or with another variant if storing or logging
+/// fails.
 pub fn trust_enrollment_root(
     store: &Store,
     label: &str,
     certificate: &CertificateDer,
+    clock: &dyn Clock,
+    actor: Actor,
 ) -> Result<i64, DecisionError> {
-    webpki::anchor_from_trusted_cert(certificate).map_err(DecisionError::InvalidCertificate)?;
-    Ok(store.add_enrollment_root(label, certificate)?)
+    let result: Result<i64, DecisionError> = (|| {
+        webpki::anchor_from_trusted_cert(certificate).map_err(DecisionError::InvalidCertificate)?;
+        Ok(store.add_enrollment_root(label, certificate)?)
+    })();
+
+    match result {
+        Ok(id) => {
+            audit(
+                store,
+                clock,
+                actor,
+                AuditEvent::EnrollmentRootTrusted {
+                    id,
+                    label: label.to_string(),
+                },
+            )?;
+            Ok(id)
+        }
+        Err(
+            e @ (DecisionError::InvalidCertificate(_)
+            | DecisionError::Store(StoreError::AlreadyExists(_))),
+        ) => {
+            audit(
+                store,
+                clock,
+                actor,
+                AuditEvent::EnrollmentRootRejected {
+                    label: label.to_string(),
+                    reason: e.to_string(),
+                },
+            )?;
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn audit(
+    store: &Store,
+    clock: &dyn Clock,
+    actor: Actor,
+    event: AuditEvent,
+) -> Result<(), StoreError> {
+    store.append_audit(&AuditRecord {
+        actor,
+        at: OffsetDateTime::from(clock.now()),
+        event,
+    })
 }
 
 #[cfg(test)]
@@ -144,9 +212,7 @@ mod tests {
     use super::*;
     use fixtures::TestCa;
     use pki_common::ManualClock;
-    use std::{
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_time() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_769_904_000)
@@ -180,11 +246,17 @@ mod tests {
     fn garbage_is_not_trusted() {
         let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
         let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        let clock = ManualClock::new(test_time());
+
         assert!(matches!(
             trust_enrollment_root(
                 &store,
                 "Test Manufacturer",
-                &CertificateDer::from(vec![1, 2, 3])
+                &CertificateDer::from(vec![1, 2, 3]),
+                &clock,
+                Actor::Administrator {
+                    name: String::from("Test Administrator")
+                }
             ),
             Err(DecisionError::InvalidCertificate(_))
         ));
@@ -208,8 +280,16 @@ mod tests {
         let test_ca_cert = test_ca.certificate();
         let created = EnrollmentRoot {
             certificate: test_ca_cert.clone(),
-            id: trust_enrollment_root(&store, organization_label, &test_ca_cert)
-                .expect("failed trusting certificate"),
+            id: trust_enrollment_root(
+                &store,
+                organization_label,
+                &test_ca_cert,
+                &clock,
+                Actor::Administrator {
+                    name: String::from("Test Administrator"),
+                },
+            )
+            .expect("failed trusting certificate"),
             label: organization_label.to_string(),
         };
 
@@ -243,7 +323,15 @@ mod tests {
         // to the administrator (R5) and the prototype adds no own
         // countermeasures (chapter 12). Kept as a visible gap for the abuse
         // cases.
-        trust_enrollment_root(&store, "End Certificate", &credential.certificate)
-            .expect("trusting certificates should work");
+        trust_enrollment_root(
+            &store,
+            "End Certificate",
+            &credential.certificate,
+            &clock,
+            Actor::Administrator {
+                name: String::from("Test Administrator"),
+            },
+        )
+        .expect("trusting certificates should work");
     }
 }
