@@ -8,13 +8,14 @@
 use rcgen::{CertificateParams, DistinguishedName, DnType, Error, KeyPair};
 use rustls_pki_types::CertificateSigningRequestDer;
 use x509_parser::{
-    asn1_rs::{FromDer, Oid as Asn1Oid},
-    certification_request::X509CertificationRequest,
-    cri_attributes::ParsedCriAttribute,
-    oid_registry::OID_X509_EXT_EXTENDED_KEY_USAGE,
+    asn1_rs::FromDer, certification_request::X509CertificationRequest,
+    cri_attributes::ParsedCriAttribute, oid_registry::OID_X509_EXT_EXTENDED_KEY_USAGE,
 };
 
-use crate::Oid;
+use crate::{
+    Oid,
+    parse::{ParseError, decode_eku, single_common_name},
+};
 
 /// Contents of a certificate signing request created by [`create_csr`].
 pub struct CsrSpec<'a> {
@@ -86,6 +87,16 @@ impl std::fmt::Display for CsrError {
 
 impl std::error::Error for CsrError {}
 
+impl From<ParseError> for CsrError {
+    fn from(err: ParseError) -> Self {
+        match err {
+            ParseError::AmbiguousCommonName => CsrError::AmbiguousCommonName,
+            ParseError::MissingCommonName => CsrError::MissingCommonName,
+            ParseError::Malformed => CsrError::Malformed,
+        }
+    }
+}
+
 /// The parts of a verified CSR that issuance needs.
 ///
 /// The values are what the requester *asks for*. Whether they are granted is
@@ -120,26 +131,9 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
     csr.verify_signature()
         .map_err(|_| CsrError::InvalidSignature)?;
 
-    let csr_cns = csr
-        .certification_request_info
-        .subject
-        .iter_common_name()
-        .map(|cn| cn.as_str())
-        .collect::<Result<Vec<&str>, _>>()
-        .map_err(|_| CsrError::Malformed)?;
+    let common_name = single_common_name(&csr.certification_request_info.subject)?;
 
-    // exactly one CN is required
-    let common_name = match csr_cns.as_slice() {
-        [] => return Err(CsrError::MissingCommonName),
-        [cn] => cn.to_string(),
-        _ => return Err(CsrError::AmbiguousCommonName),
-    };
-
-    // The extended key usage extension is decoded from its raw value instead
-    // of using x509-parser's `ExtendedKeyUsage`. That type stores standard
-    // purposes such as clientAuth as booleans and only custom ones in
-    // `other`, so reading `other` alone would silently drop them. Decoding
-    // the value as SEQUENCE OF OID reports every requested OID alike.
+    // Collect the EKU extension from the extension request attribute.
     let eku_extensions = csr
         .certification_request_info
         .iter_attributes()
@@ -153,23 +147,11 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
 
     // A duplicate extension is rejected, as RFC 5280 (section 4.2) forbids
     // more than one instance of an extension in a certificate.
-    let asn1_oids: Vec<Asn1Oid> = match eku_extensions.as_slice() {
+    let requested_extended_key_usages = match eku_extensions.as_slice() {
         [] => Vec::new(),
-        [ext] => {
-            let (rest, oids) =
-                Vec::<Asn1Oid>::from_der(ext.value).map_err(|_| CsrError::Malformed)?;
-            if !rest.is_empty() {
-                return Err(CsrError::Malformed);
-            }
-            oids
-        }
+        [ext] => decode_eku(ext.value)?,
         _ => return Err(CsrError::Malformed),
     };
-
-    let requested_extended_key_usages = asn1_oids
-        .iter()
-        .map(to_oid)
-        .collect::<Result<Vec<_>, _>>()?;
 
     let public_key_der = csr.certification_request_info.subject_pki.raw.to_vec();
 
@@ -178,12 +160,6 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
         requested_extended_key_usages,
         public_key_der,
     })
-}
-
-fn to_oid(asn1_oid: &Asn1Oid) -> Result<Oid, CsrError> {
-    // `iter` returns `None` if an arc does not fit into `u64`.
-    let arcs: Vec<u64> = asn1_oid.iter().ok_or(CsrError::Malformed)?.collect();
-    Oid::new(arcs).map_err(|_| CsrError::Malformed)
 }
 
 #[cfg(test)]

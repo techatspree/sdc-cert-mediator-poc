@@ -4,6 +4,7 @@ mod clock;
 mod crl;
 mod csr;
 mod oid;
+mod parse;
 mod x509;
 
 pub use clock::{Clock, ManualClock, SystemClock};
