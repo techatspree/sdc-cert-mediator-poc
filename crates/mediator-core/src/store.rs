@@ -262,6 +262,12 @@ impl Store {
         Ok(roots)
     }
 
+    /// Appends `record` as one JSON line to the audit log file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Json`] if the record cannot be serialized and
+    /// [`StoreError::Io`] if the file cannot be opened or written.
     pub fn append_audit(&self, record: &AuditRecord) -> Result<(), StoreError> {
         let mut log_file = OpenOptions::new()
             .append(true)
@@ -273,6 +279,14 @@ impl Store {
         Ok(())
     }
 
+    /// Returns all audit records in the order they were written. A missing
+    /// log file means that nothing has been recorded yet and yields an empty
+    /// list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] if the file cannot be read and
+    /// [`StoreError::Json`] if a line is not a valid record.
     pub fn read_audit_log(&self) -> Result<Vec<AuditRecord>, StoreError> {
         let buf = match std::fs::read_to_string(self.data_dir.join(Self::AUDIT_LOG_FILE)) {
             Ok(res) => res,

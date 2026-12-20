@@ -1,3 +1,3 @@
-fn main() {
-    println!("Hello, world!");
-}
+//! Network front end of the mediator
+
+fn main() {}

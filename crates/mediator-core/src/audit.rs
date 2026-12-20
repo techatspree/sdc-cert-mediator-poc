@@ -1,25 +1,52 @@
+//! Audit trail of the mediator (E4): every decision with its time, the
+//! identity that caused it and its outcome. Stored as JSON lines by `store`.
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+/// The identity that caused a decision.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Actor {
+    /// The mediator itself, e.g. when creating its root on first start.
     Mediator,
-    Administrator { name: String },
+    /// An administrator.
+    Administrator {
+        /// Name of the administrator.
+        name: String,
+    },
 }
 
+/// A decision of the mediator.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuditEvent {
+    /// The mediator root was created.
     MediatorRootCreated,
-    EnrollmentRootTrusted { id: i64, label: String },
-    EnrollmentRootRejected { label: String, reason: String },
+    /// An enrollment root certificate was added to the trusted ones.
+    EnrollmentRootTrusted {
+        /// Identifier under which the root is stored.
+        id: i64,
+        /// Human-readable name of the root, typically the manufacturer.
+        label: String,
+    },
+    /// An enrollment root certificate was rejected.
+    EnrollmentRootRejected {
+        /// Human-readable name given for the root.
+        label: String,
+        /// Why the root was rejected.
+        reason: String,
+    },
 }
 
+/// One entry of the audit trail.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct AuditRecord {
+    /// When the decision was made, written as RFC 3339.
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+    /// Who caused the decision.
     pub actor: Actor,
+    /// What was decided.
     pub event: AuditEvent,
 }
