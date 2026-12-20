@@ -13,5 +13,6 @@ pub use csr::{CsrError, CsrSpec, ParsedCsr, create_csr, parse_csr};
 pub use oid::{Oid, OidError};
 pub use rcgen::{Error, KeyPair, PublicKeyData};
 pub use x509::{
-    EndEntitySpec, KeyAlgorithm, RootCaSpec, create_root_ca, generate_key_pair, issue_certificate,
+    CertificateError, EndEntitySpec, KeyAlgorithm, ParsedCertificate, RootCaSpec, create_root_ca,
+    generate_key_pair, issue_certificate, parse_certificate,
 };

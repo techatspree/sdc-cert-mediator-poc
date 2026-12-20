@@ -9,8 +9,14 @@ use rcgen::{
 };
 use rustls_pki_types::CertificateDer;
 use std::time::{Duration, SystemTime};
+use x509_parser::{
+    asn1_rs::FromDer, certificate::X509Certificate, oid_registry::OID_X509_EXT_EXTENDED_KEY_USAGE,
+};
 
-use crate::Oid;
+use crate::{
+    Oid,
+    parse::{ParseError, decode_eku, single_common_name},
+};
 
 /// Supported key and signature algorithms.
 ///
@@ -176,6 +182,83 @@ pub fn issue_certificate(
         .map(CertificateDer::from)
 }
 
+/// Reasons why [`parse_certificate`] rejects a certificate.
+#[derive(Debug)]
+pub enum CertificateError {
+    /// The subject contains no common name.
+    MissingCommonName,
+    /// The subject contains more than one common name, so the identity is
+    /// not unique.
+    AmbiguousCommonName,
+    /// The certificate is not valid DER, has trailing bytes, contains more than one
+    /// extended key usage extension, or uses OID arcs larger than `u64`.
+    Malformed,
+}
+
+impl std::fmt::Display for CertificateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingCommonName => write!(f, "missing common name"),
+            Self::AmbiguousCommonName => write!(f, "ambiguous common name"),
+            Self::Malformed => write!(f, "malformed certificate"),
+        }
+    }
+}
+
+impl std::error::Error for CertificateError {}
+
+impl From<ParseError> for CertificateError {
+    fn from(err: ParseError) -> Self {
+        match err {
+            ParseError::AmbiguousCommonName => CertificateError::AmbiguousCommonName,
+            ParseError::MissingCommonName => CertificateError::MissingCommonName,
+            ParseError::Malformed => CertificateError::Malformed,
+        }
+    }
+}
+
+/// The parts of a certificate needed by the mediator.
+#[derive(Debug)]
+pub struct ParsedCertificate {
+    /// The single common name of the subject.
+    pub common_name: String,
+    /// All extended key usages, standard and custom alike.
+    /// Empty if the certificate has no extended key usage extension.
+    pub extended_key_usages: Vec<Oid>,
+}
+
+/// Parses a DER-encoded certificate. The signature is not verified: that is
+/// done when validating the chain.
+///
+/// # Errors
+///
+/// See [`CertificateError`] for the reasons a certificate is rejected.
+pub fn parse_certificate(
+    certificate: &CertificateDer,
+) -> Result<ParsedCertificate, CertificateError> {
+    let (rest, certificate) =
+        X509Certificate::from_der(certificate).map_err(|_| CertificateError::Malformed)?;
+
+    if !rest.is_empty() {
+        return Err(CertificateError::Malformed);
+    }
+
+    let common_name = single_common_name(&certificate.subject)?;
+
+    let extended_key_usages = match certificate
+        .get_extension_unique(&OID_X509_EXT_EXTENDED_KEY_USAGE)
+        .map_err(|_| CertificateError::Malformed)?
+    {
+        Some(extension) => decode_eku(extension.value)?,
+        None => Vec::new(),
+    };
+
+    Ok(ParsedCertificate {
+        common_name,
+        extended_key_usages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::UNIX_EPOCH;
@@ -227,10 +310,16 @@ mod tests {
     }
 
     fn issue_test_certificate() -> (CertificateDer<'static>, CertificateDer<'static>) {
+        issue_test_certificate_with_ekus(&test_ekus())
+    }
+
+    fn issue_test_certificate_with_ekus(
+        ekus: &[Oid],
+    ) -> (CertificateDer<'static>, CertificateDer<'static>) {
         let (root_certificate, root_key_pair) = generate_root_certificate();
         let spec = EndEntitySpec {
             common_name: TEST_COMMON_NAME,
-            extended_key_usages: &test_ekus(),
+            extended_key_usages: ekus,
             serial_number: TEST_SERIAL,
             not_before: test_end_entity_not_before(),
             validity: TEST_END_ENTITY_VALIDITY,
@@ -409,6 +498,48 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             TEST_CRL_URIS
+        );
+    }
+
+    #[test]
+    fn parsed_certificate_roundtrips() {
+        let (certificate, _) = issue_test_certificate();
+        let parsed = parse_certificate(&certificate).expect("failed parsing certificate");
+        assert_eq!(parsed.extended_key_usages, test_ekus());
+        assert_eq!(parsed.common_name, TEST_COMMON_NAME)
+    }
+
+    #[test]
+    fn certificate_without_eku_has_none() {
+        let (root_certificate, _) = generate_root_certificate();
+        assert!(
+            parse_certificate(&root_certificate)
+                .expect("failed parsing root certificate")
+                .extended_key_usages
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn garbage_certificate_is_malformed() {
+        assert!(matches!(
+            parse_certificate(&CertificateDer::from(vec![1, 2, 3])),
+            Err(CertificateError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn standard_ekus_are_reported() {
+        // clientAuth is a standard purpose that x509-parser's
+        // `ExtendedKeyUsage` would only expose as a boolean.
+        let client_auth = Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2]).expect("valid OID");
+        let (certificate, _) = issue_test_certificate_with_ekus(std::slice::from_ref(&client_auth));
+
+        assert_eq!(
+            parse_certificate(&certificate)
+                .expect("failed parsing certificate")
+                .extended_key_usages,
+            vec![client_auth]
         );
     }
 }
