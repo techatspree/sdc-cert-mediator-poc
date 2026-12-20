@@ -293,8 +293,10 @@ mod tests {
 
     use pki_common::{RootCaSpec, create_root_ca, generate_key_pair};
     use tempfile::TempDir;
+    use time::OffsetDateTime;
 
     use super::*;
+    use crate::audit::{Actor, AuditEvent};
 
     fn test_time() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_769_904_000)
@@ -315,6 +317,12 @@ mod tests {
             .expect("failed generating the root ca certificate");
 
         (root_ca_cert, key_pair)
+    }
+
+    fn actor() -> Actor {
+        Actor::Administrator {
+            name: String::from("Alice"),
+        }
     }
 
     fn test_store() -> (Store, TempDir) {
@@ -441,5 +449,45 @@ mod tests {
             store.add_enrollment_root(test_label, &root_ca_cert),
             Err(StoreError::AlreadyExists(_))
         ));
+    }
+
+    #[test]
+    fn audit_log_roundtrips() {
+        let (store, _tmp_dir) = test_store();
+        let at = OffsetDateTime::from(test_time());
+
+        let root_created = AuditRecord {
+            at,
+            actor: Actor::Mediator,
+            event: AuditEvent::MediatorRootCreated,
+        };
+        let root_trusted = AuditRecord {
+            at,
+            actor: actor(),
+            event: AuditEvent::EnrollmentRootTrusted {
+                id: 1,
+                label: "Test Root".to_string(),
+            },
+        };
+
+        store
+            .append_audit(&root_created)
+            .expect("failed appending first record");
+        store
+            .append_audit(&root_trusted)
+            .expect("failed appending second record");
+
+        assert_eq!(
+            store.read_audit_log().expect("failed reading audit log"),
+            vec![root_created, root_trusted]
+        );
+    }
+
+    #[test]
+    fn missing_audit_log_is_empty() {
+        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
+        let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        let log = store.read_audit_log().expect("failed reading audit log");
+        assert!(log.is_empty());
     }
 }
