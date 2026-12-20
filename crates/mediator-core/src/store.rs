@@ -35,6 +35,7 @@ pub enum StoreError {
     AlreadyExists(String),
     /// Serde Logging Tool returned an error.
     Json(serde_json::Error),
+    NotFound(String),
 }
 
 // Display names only this layer's failure. The underlying error is exposed
@@ -49,6 +50,7 @@ impl std::fmt::Display for StoreError {
             Self::Inconsistent(msg) => write!(f, "inconsistency error: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "duplication error: {msg}"),
             Self::Json(_) => write!(f, "logging error"),
+            Self::NotFound(_) => write!(f, "not found error"),
         }
     }
 }
@@ -62,6 +64,7 @@ impl std::error::Error for StoreError {
             Self::Json(e) => Some(e),
             Self::AlreadyExists(_) => None,
             Self::Inconsistent(_) => None,
+            Self::NotFound(_) => None,
         }
     }
 }
@@ -102,6 +105,12 @@ pub struct EnrollmentRoot {
     pub certificate: CertificateDer<'static>,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct AllowedIdentity {
+    pub identity: String,
+    pub enrollment_root_id: i64,
+}
+
 /// Access to the persisted state in one data directory.
 pub struct Store {
     conn: Connection,
@@ -122,17 +131,26 @@ impl Store {
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
         std::fs::create_dir_all(data_dir)?;
         let conn = Connection::open(data_dir.join("mediator.db"))?;
-        // single row: there is only one mediator root
+
         conn.execute_batch(
-            r"CREATE TABLE IF NOT EXISTS mediator_root (
+            r"
+            PRAGMA foreign_keys = ON;
+
+            -- single row: there is only one mediator root
+            CREATE TABLE IF NOT EXISTS mediator_root (
                 id          INTEGER PRIMARY KEY CHECK (id = 1),
                 certificate BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS enrollment_root (
-            id          INTEGER PRIMARY KEY,
-            label       TEXT NOT NULL,
-            certificate BLOB NOT NULL UNIQUE
-        );",
+                id          INTEGER PRIMARY KEY,
+                label       TEXT NOT NULL,
+                certificate BLOB NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS allowed_identity (
+                identity           TEXT PRIMARY KEY,
+                enrollment_root_id INTEGER NOT NULL REFERENCES enrollment_root(id)
+            );
+            ",
         )?;
 
         Ok(Self {
@@ -260,6 +278,75 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(roots)
+    }
+
+    pub fn add_allowed_identity(
+        &self,
+        identity: &str,
+        enrollment_root_id: i64,
+    ) -> Result<(), StoreError> {
+        match self.conn.execute(
+            "INSERT INTO allowed_identity (identity, enrollment_root_id) VALUES (?1, ?2)",
+            rusqlite::params![identity, enrollment_root_id],
+        ) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+            {
+                Err(StoreError::AlreadyExists(format!(
+                    "allowed identity already stored (identity: {identity})"
+                )))
+            }
+
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+            {
+                Err(StoreError::NotFound(format!(
+                    "enrollment root id not found (id: {enrollment_root_id})"
+                )))
+            }
+
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    pub fn remove_allowed_identity(&self, identity: &str) -> Result<bool, StoreError> {
+        let removed = self.conn.execute(
+            "DELETE FROM allowed_identity WHERE identity = ?1",
+            [identity],
+        )?;
+        Ok(removed > 0)
+    }
+
+    pub fn allowed_identity(&self, identity: &str) -> Result<Option<AllowedIdentity>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT identity, enrollment_root_id FROM allowed_identity WHERE identity = ?1",
+                [identity],
+                |row| {
+                    Ok(AllowedIdentity {
+                        identity: row.get(0)?,
+                        enrollment_root_id: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)
+    }
+
+    pub fn list_allowed_identities(&self) -> Result<Vec<AllowedIdentity>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT identity, enrollment_root_id FROM allowed_identity ORDER BY identity",
+        )?;
+        let identities = stmt
+            .query_map([], |row| {
+                Ok(AllowedIdentity {
+                    identity: row.get(0)?,
+                    enrollment_root_id: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(identities)
     }
 
     /// Appends `record` as one JSON line to the audit log file.

@@ -192,6 +192,62 @@ pub fn trust_enrollment_root(
     }
 }
 
+pub fn allow_identity(
+    store: &Store,
+    identity: &str,
+    enrollment_root_id: i64,
+    clock: &dyn Clock,
+    actor: Actor,
+) -> Result<(), DecisionError> {
+    match store.add_allowed_identity(identity, enrollment_root_id) {
+        Ok(()) => {
+            audit(
+                store,
+                clock,
+                actor,
+                AuditEvent::IdentityAllowed {
+                    identity: identity.to_string(),
+                    enrollment_root_id,
+                },
+            )?;
+            Ok(())
+        }
+        Err(e @ (StoreError::AlreadyExists(_) | StoreError::NotFound(_))) => {
+            audit(
+                store,
+                clock,
+                actor,
+                AuditEvent::IdentityRejected {
+                    identity: identity.to_string(),
+                    reason: e.to_string(),
+                },
+            )?;
+            Err(e.into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn remove_identity(
+    store: &Store,
+    identity: &str,
+    clock: &dyn Clock,
+    actor: Actor,
+) -> Result<bool, DecisionError> {
+    let removed = store.remove_allowed_identity(identity)?;
+    if removed {
+        audit(
+            store,
+            clock,
+            actor,
+            AuditEvent::IdentityRemoved {
+                identity: identity.to_string(),
+            },
+        )?;
+    }
+    Ok(removed)
+}
+
 fn audit(
     store: &Store,
     clock: &dyn Clock,

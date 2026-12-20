@@ -37,6 +37,17 @@ pub enum AuditEvent {
         /// Why the root was rejected.
         reason: String,
     },
+    IdentityAllowed {
+        identity: String,
+        enrollment_root_id: i64,
+    },
+    IdentityRemoved {
+        identity: String,
+    },
+    IdentityRejected {
+        identity: String,
+        reason: String,
+    },
 }
 
 /// One entry of the audit trail.
