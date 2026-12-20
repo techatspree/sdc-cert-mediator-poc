@@ -1,5 +1,7 @@
 //! Object identifiers (OIDs) as used for extended key usages.
 
+use x509_parser::asn1_rs::Oid as Asn1Oid;
+
 /// An object identifier, stored as its sequence of arcs.
 ///
 /// `Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2])` is `1.3.6.1.5.5.7.3.2`.
@@ -49,6 +51,19 @@ impl Oid {
         Ok(Oid(arcs))
     }
 
+    /// Converts an OID parsed by x509-parser.
+    ///
+    /// Crate-internal so that x509-parser types stay out of the public API.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidError::ArcTooLarge`] if an arc does not fit into `u64`,
+    /// and the errors of [`Oid::new`] otherwise.
+    pub(crate) fn from_asn1(oid: &Asn1Oid) -> Result<Self, OidError> {
+        let arcs: Vec<u64> = oid.iter().ok_or(OidError::ArcTooLarge)?.collect();
+        Oid::new(arcs)
+    }
+
     /// Converts the OID into an `rcgen` extended key usage.
     pub(crate) fn to_rcgen_eku(&self) -> rcgen::ExtendedKeyUsagePurpose {
         rcgen::ExtendedKeyUsagePurpose::Other(self.0.clone())
@@ -75,6 +90,8 @@ pub enum OidError {
         /// The rejected second arc.
         second: u64,
     },
+    /// An arc does not fit into `u64`.
+    ArcTooLarge,
 }
 
 impl std::fmt::Display for OidError {
@@ -88,6 +105,7 @@ impl std::fmt::Display for OidError {
                 f,
                 "the second arc of an OID must be less than 40 when the first arc is {first}, got {second}"
             ),
+            Self::ArcTooLarge => write!(f, "arc does not fit into u64"),
         }
     }
 }
@@ -96,6 +114,8 @@ impl std::error::Error for OidError {}
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::*;
 
     #[test]
@@ -147,5 +167,19 @@ mod tests {
     #[test]
     fn oid_accepts_large_second_arc_under_2() {
         assert!(Oid::new(vec![2, 999]).is_ok());
+    }
+
+    #[test]
+    fn asn1_oid_with_arc_above_u64_is_rejected() {
+        // 2.25.2^64: the third arc is one above u64::MAX
+        let bytes: &[u8] = &[
+            0x69, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ];
+        let asn1_oid = Asn1Oid::new(Cow::Borrowed(bytes));
+
+        assert!(matches!(
+            Oid::from_asn1(&asn1_oid),
+            Err(OidError::ArcTooLarge)
+        ));
     }
 }
