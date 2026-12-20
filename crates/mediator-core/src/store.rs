@@ -185,7 +185,7 @@ impl Store {
     pub fn load_mediator_root(
         &self,
     ) -> Result<Option<(CertificateDer<'static>, KeyPair)>, StoreError> {
-        let cert = self
+        let certificate = self
             .conn
             .query_row(
                 "SELECT certificate FROM mediator_root WHERE id = 1",
@@ -199,9 +199,9 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
 
-        match (cert, key_pem) {
-            (Some(cert), Some(key_pem)) => Ok(Some((
-                CertificateDer::from(cert),
+        match (certificate, key_pem) {
+            (Some(certificate), Some(key_pem)) => Ok(Some((
+                CertificateDer::from(certificate),
                 KeyPair::from_pem(&key_pem)?,
             ))),
             (None, None) => Ok(None),
@@ -268,7 +268,7 @@ impl Store {
     ///
     /// Returns [`StoreError::Json`] if the record cannot be serialized and
     /// [`StoreError::Io`] if the file cannot be opened or written.
-    pub fn append_audit(&self, record: &AuditRecord) -> Result<(), StoreError> {
+    pub fn append_audit_record(&self, record: &AuditRecord) -> Result<(), StoreError> {
         let mut log_file = OpenOptions::new()
             .append(true)
             .create(true)
@@ -288,16 +288,16 @@ impl Store {
     /// Returns [`StoreError::Io`] if the file cannot be read and
     /// [`StoreError::Json`] if a line is not a valid record.
     pub fn read_audit_log(&self) -> Result<Vec<AuditRecord>, StoreError> {
-        let buf = match std::fs::read_to_string(self.data_dir.join(Self::AUDIT_LOG_FILE)) {
+        let content = match std::fs::read_to_string(self.data_dir.join(Self::AUDIT_LOG_FILE)) {
             Ok(res) => res,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let result = buf
+        let records = content
             .lines()
             .map(serde_json::from_str)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(result)
+        Ok(records)
     }
 }
 
@@ -453,10 +453,10 @@ mod tests {
         };
 
         env.store
-            .append_audit(&root_created)
+            .append_audit_record(&root_created)
             .expect("failed appending first record");
         env.store
-            .append_audit(&root_trusted)
+            .append_audit_record(&root_trusted)
             .expect("failed appending second record");
 
         assert_eq!(

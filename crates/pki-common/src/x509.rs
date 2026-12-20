@@ -227,7 +227,7 @@ mod tests {
     }
 
     fn issue_test_certificate() -> (CertificateDer<'static>, CertificateDer<'static>) {
-        let (root_certificate, root_keys) = generate_root_certificate();
+        let (root_certificate, root_key_pair) = generate_root_certificate();
         let spec = EndEntitySpec {
             common_name: TEST_COMMON_NAME,
             extended_key_usages: &test_ekus(),
@@ -241,7 +241,7 @@ mod tests {
             .subject_public_key_info();
 
         let end_entity_certificate =
-            issue_certificate(&spec, &spki_der, &root_certificate, &root_keys)
+            issue_certificate(&spec, &spki_der, &root_certificate, &root_key_pair)
                 .expect("failed issuing end entity certificate");
         (end_entity_certificate, root_certificate)
     }

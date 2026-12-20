@@ -74,16 +74,17 @@ pub fn create_crl(
         .map(CertificateRevocationListDer::from)
 }
 
-/// Reads the subject key identifier of `cert`.
+/// Reads the subject key identifier of `certificate`.
 ///
 /// Unlike rcgen, which computes a replacement if the extension is missing,
 /// this fails: a CA certificate without subject key identifier violates
 /// RFC 5280 (section 4.2.1.2), and a computed value might match no
 /// certificate.
-fn subject_key_identifier(cert: &CertificateDer) -> Result<Vec<u8>, Error> {
-    let (_, cert) = X509Certificate::from_der(cert).map_err(|_| Error::CouldNotParseCertificate)?;
+fn subject_key_identifier(certificate: &CertificateDer) -> Result<Vec<u8>, Error> {
+    let (_, certificate) =
+        X509Certificate::from_der(certificate).map_err(|_| Error::CouldNotParseCertificate)?;
 
-    match cert
+    match certificate
         .get_extension_unique(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
         .map_err(|_| Error::CouldNotParseCertificate)?
         .map(|ext| ext.parsed_extension())

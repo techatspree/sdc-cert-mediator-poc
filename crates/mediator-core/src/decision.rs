@@ -198,7 +198,7 @@ fn audit(
     actor: Actor,
     event: AuditEvent,
 ) -> Result<(), StoreError> {
-    store.append_audit(&AuditRecord {
+    store.append_audit_record(&AuditRecord {
         actor,
         at: OffsetDateTime::from(clock.now()),
         event,
