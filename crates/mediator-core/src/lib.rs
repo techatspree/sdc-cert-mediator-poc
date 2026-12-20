@@ -4,3 +4,6 @@
 pub mod audit;
 pub mod decision;
 pub mod store;
+
+#[cfg(test)]
+mod test_support;

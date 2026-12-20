@@ -207,42 +207,22 @@ fn audit(
 
 #[cfg(test)]
 mod tests {
-    use crate::store::EnrollmentRoot;
-
     use super::*;
-    use fixtures::TestCa;
-    use pki_common::ManualClock;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn test_time() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(1_769_904_000)
-    }
-
-    fn actor() -> Actor {
-        Actor::Administrator {
-            name: String::from("Alice"),
-        }
-    }
+    use crate::{
+        store::EnrollmentRoot,
+        test_support::{TestEnv, administrator, garbage_certificate, manufacturer_ca, root_config},
+    };
 
     #[test]
     fn root_survives_restart() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let clock = ManualClock::new(test_time());
-        let config = MediatorRootConfig {
-            organization: "Test Organization".to_string(),
-            common_name: "Test Mediator".to_string(),
-            validity: Duration::from_hours(365 * 24),
-        };
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        let created = load_or_create_mediator_root(&store, &clock, &config)
-            .expect("failed loading or creating mediator root")
+        let env = TestEnv::new();
+        let created = load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+            .expect("failed creating mediator root")
             .certificate;
 
-        drop(store); // closes the database = "shutdown"
-        let store = Store::open(tmp_dir.path()).expect("failed reopening store");
-
-        let loaded = load_or_create_mediator_root(&store, &clock, &config)
-            .expect("failed loading or creating mediator root")
+        let env = env.reopen();
+        let loaded = load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+            .expect("failed loading mediator root")
             .certificate;
 
         assert_eq!(created, loaded);
@@ -250,24 +230,20 @@ mod tests {
 
     #[test]
     fn garbage_is_not_trusted() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        let clock = ManualClock::new(test_time());
+        let env = TestEnv::new();
 
         assert!(matches!(
             trust_enrollment_root(
-                &store,
+                &env.store,
                 "Test Manufacturer",
-                &CertificateDer::from(vec![1, 2, 3]),
-                &clock,
-                Actor::Administrator {
-                    name: String::from("Test Administrator")
-                }
+                &garbage_certificate(),
+                &env.clock,
+                administrator(),
             ),
             Err(DecisionError::InvalidCertificate(_))
         ));
         assert!(
-            store
+            env.store
                 .list_enrollment_roots()
                 .expect("failed loading enrollment roots")
                 .is_empty()
@@ -276,52 +252,40 @@ mod tests {
 
     #[test]
     fn trusted_root_survives_restart() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        let clock = ManualClock::new(test_time());
+        let env = TestEnv::new();
+        let ca = manufacturer_ca();
+        let label = "Test Manufacturer";
 
-        let organization_label = "Test Manufacturer";
-        let test_ca = TestCa::new(organization_label, clock.now(), Duration::from_hours(1));
+        let id = trust_enrollment_root(
+            &env.store,
+            label,
+            ca.certificate(),
+            &env.clock,
+            administrator(),
+        )
+        .expect("failed trusting certificate");
 
-        let test_ca_cert = test_ca.certificate();
-        let created = EnrollmentRoot {
-            certificate: test_ca_cert.clone(),
-            id: trust_enrollment_root(
-                &store,
-                organization_label,
-                test_ca_cert,
-                &clock,
-                Actor::Administrator {
-                    name: String::from("Test Administrator"),
-                },
-            )
-            .expect("failed trusting certificate"),
-            label: organization_label.to_string(),
-        };
+        let env = env.reopen();
 
-        drop(store); // closes the database = "shutdown"
-
-        let store = Store::open(tmp_dir.path()).expect("failed reopening store");
-        let loaded = store
-            .list_enrollment_roots()
-            .expect("failed loading enrollment roots");
-
-        assert_eq!(loaded, vec![created]);
+        assert_eq!(
+            env.store
+                .list_enrollment_roots()
+                .expect("failed loading enrollment roots"),
+            vec![EnrollmentRoot {
+                id,
+                label: label.to_string(),
+                certificate: ca.certificate().clone(),
+            }]
+        );
     }
 
     #[test]
     fn end_entity_certificate_is_accepted() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        let clock = ManualClock::new(test_time());
-
-        let organization_label = "Test Manufacturer";
-        let test_ca = TestCa::new(organization_label, clock.now(), Duration::from_hours(1));
-
-        let credential = test_ca.issue(
+        let env = TestEnv::new();
+        let credential = manufacturer_ca().issue(
             "Test End Certificate",
             &[],
-            clock.now(),
+            env.clock.now(),
             Duration::from_hours(1),
         );
 
@@ -330,107 +294,91 @@ mod tests {
         // countermeasures (chapter 12). Kept as a visible gap for the abuse
         // cases.
         trust_enrollment_root(
-            &store,
+            &env.store,
             "End Certificate",
             &credential.certificate,
-            &clock,
-            Actor::Administrator {
-                name: String::from("Test Administrator"),
-            },
+            &env.clock,
+            administrator(),
         )
         .expect("trusting certificates should work");
     }
 
     #[test]
     fn creating_root_is_audited() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let clock = ManualClock::new(test_time());
-        let config = MediatorRootConfig {
-            organization: "Test Organization".to_string(),
-            common_name: "Test Mediator".to_string(),
-            validity: Duration::from_hours(365 * 24),
-        };
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        load_or_create_mediator_root(&store, &clock, &config)
-            .expect("failed loading or creating mediator root");
-
-        let audit_log = store.read_audit_log().expect("failed loading log");
+        let env = TestEnv::new();
+        load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+            .expect("failed creating mediator root");
 
         let expected = vec![AuditRecord {
             actor: Actor::Mediator,
-            at: OffsetDateTime::from(clock.now()),
+            at: OffsetDateTime::from(env.clock.now()),
             event: AuditEvent::MediatorRootCreated,
         }];
+        assert_eq!(
+            env.store.read_audit_log().expect("failed loading log"),
+            expected
+        );
 
-        assert_eq!(audit_log, expected);
-
-        load_or_create_mediator_root(&store, &clock, &config)
-            .expect("failed loading or creating mediator root");
-
-        let audit_log_2 = store.read_audit_log().expect("failed loading log");
-
-        assert_eq!(audit_log_2, expected);
+        // Loading the existing root is no decision and adds no record.
+        load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+            .expect("failed loading mediator root");
+        assert_eq!(
+            env.store.read_audit_log().expect("failed loading log"),
+            expected
+        );
     }
 
     #[test]
     fn trusting_root_is_audited() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let clock = ManualClock::new(test_time());
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        let test_ca = TestCa::new("Test Manufacturer", clock.now(), Duration::from_hours(1));
+        let env = TestEnv::new();
         let label = "Test Manufacturer Enrollment Root";
-        let id = trust_enrollment_root(&store, label, test_ca.certificate(), &clock, actor())
-            .expect("failed trusting enrollment root");
 
-        let audit_log = store.read_audit_log().expect("failed loading log");
+        let id = trust_enrollment_root(
+            &env.store,
+            label,
+            manufacturer_ca().certificate(),
+            &env.clock,
+            administrator(),
+        )
+        .expect("failed trusting enrollment root");
 
-        let expected = vec![AuditRecord {
-            actor: actor(),
-            at: OffsetDateTime::from(clock.now()),
-            event: AuditEvent::EnrollmentRootTrusted {
-                id,
-                label: label.to_string(),
-            },
-        }];
-
-        assert_eq!(audit_log, expected);
+        assert_eq!(
+            env.store.read_audit_log().expect("failed loading log"),
+            vec![AuditRecord {
+                actor: administrator(),
+                at: OffsetDateTime::from(env.clock.now()),
+                event: AuditEvent::EnrollmentRootTrusted {
+                    id,
+                    label: label.to_string(),
+                },
+            }]
+        );
     }
 
     #[test]
     fn rejected_root_is_audited() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let clock = ManualClock::new(test_time());
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
+        let env = TestEnv::new();
+        let ca = manufacturer_ca();
         let label = "Test Manufacturer Enrollment Root";
+        let trust = |certificate: &CertificateDer| {
+            trust_enrollment_root(&env.store, label, certificate, &env.clock, administrator())
+        };
 
-        let garbage_err = trust_enrollment_root(
-            &store,
-            label,
-            &CertificateDer::from(vec![1, 2, 3]),
-            &clock,
-            actor(),
-        )
-        .expect_err("garbage must be rejected");
-
+        let garbage_err = trust(&garbage_certificate()).expect_err("garbage must be rejected");
         assert!(matches!(garbage_err, DecisionError::InvalidCertificate(_)));
 
-        let test_ca = TestCa::new("Test Manufacturer", clock.now(), Duration::from_hours(1));
-        let id = trust_enrollment_root(&store, label, test_ca.certificate(), &clock, actor())
-            .expect("failed adding trusted root certificate");
-        let duplicate_err =
-            trust_enrollment_root(&store, label, test_ca.certificate(), &clock, actor())
-                .expect_err("duplicate must be rejected");
-
+        let id = trust(ca.certificate()).expect("failed adding trusted root certificate");
+        let duplicate_err = trust(ca.certificate()).expect_err("duplicate must be rejected");
         assert!(matches!(
             duplicate_err,
             DecisionError::Store(StoreError::AlreadyExists(_))
         ));
 
-        let at = OffsetDateTime::from(clock.now());
+        let at = OffsetDateTime::from(env.clock.now());
         let expected = vec![
             AuditRecord {
                 at,
-                actor: actor(),
+                actor: administrator(),
                 event: AuditEvent::EnrollmentRootRejected {
                     label: label.to_string(),
                     reason: garbage_err.to_string(),
@@ -438,7 +386,7 @@ mod tests {
             },
             AuditRecord {
                 at,
-                actor: actor(),
+                actor: administrator(),
                 event: AuditEvent::EnrollmentRootTrusted {
                     id,
                     label: label.to_string(),
@@ -446,7 +394,7 @@ mod tests {
             },
             AuditRecord {
                 at,
-                actor: actor(),
+                actor: administrator(),
                 event: AuditEvent::EnrollmentRootRejected {
                     label: label.to_string(),
                     reason: duplicate_err.to_string(),
@@ -454,7 +402,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            store.read_audit_log().expect("failed loading log"),
+            env.store.read_audit_log().expect("failed loading log"),
             expected
         );
     }

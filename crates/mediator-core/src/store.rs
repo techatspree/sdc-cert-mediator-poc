@@ -303,53 +303,20 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use pki_common::{RootCaSpec, create_root_ca, generate_key_pair};
-    use tempfile::TempDir;
+    use fixtures::test_time;
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::audit::{Actor, AuditEvent};
-
-    fn test_time() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(1_769_904_000)
-    }
-
-    fn test_root() -> (CertificateDer<'static>, KeyPair) {
-        let root_ca_spec = RootCaSpec {
-            country: "DE",
-            organization: "Test Organization",
-            common_name: "Test Root CA",
-            not_before: test_time(),
-            validity: Duration::from_hours(365 * 24),
-        };
-
-        let key_pair = generate_key_pair(pki_common::KeyAlgorithm::EcdsaP256)
-            .expect("failed generating key pair");
-        let root_ca_cert = create_root_ca(&root_ca_spec, &key_pair)
-            .expect("failed generating the root ca certificate");
-
-        (root_ca_cert, key_pair)
-    }
-
-    fn actor() -> Actor {
-        Actor::Administrator {
-            name: String::from("Alice"),
-        }
-    }
-
-    fn test_store() -> (Store, TempDir) {
-        let tmp_dir = tempfile::tempdir().expect("failed to create tempdir");
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        (store, tmp_dir)
-    }
+    use crate::{
+        audit::{Actor, AuditEvent},
+        test_support::{TestEnv, administrator, self_signed_root},
+    };
 
     #[test]
     fn empty_store_has_no_root() {
-        let (store, _tmp_dir) = test_store();
+        let env = TestEnv::new();
         assert!(
-            store
+            env.store
                 .load_mediator_root()
                 .expect("failed trying to load the mediator root")
                 .is_none()
@@ -358,14 +325,15 @@ mod tests {
 
     #[test]
     fn saved_root_roundtrips() {
-        let (root_ca_cert, root_key_pair) = test_root();
-        let (store, _tmp_dir) = test_store();
+        let env = TestEnv::new();
+        let (root_ca_cert, root_key_pair) = self_signed_root();
 
-        store
+        env.store
             .save_mediator_root(&root_ca_cert, &root_key_pair)
             .expect("failed saving mediator root");
 
-        let (loaded_cert, loaded_key_pair) = store
+        let (loaded_cert, loaded_key_pair) = env
+            .store
             .load_mediator_root()
             .expect("failed loading mediator root")
             .expect("no certificate found");
@@ -379,58 +347,59 @@ mod tests {
 
     #[test]
     fn certificate_without_key_is_inconsistent() {
-        let (root_ca_cert, root_key_pair) = test_root();
-        let (store, tmp_dir) = test_store();
+        let env = TestEnv::new();
+        let (root_ca_cert, root_key_pair) = self_signed_root();
 
-        store
+        env.store
             .save_mediator_root(&root_ca_cert, &root_key_pair)
             .expect("failed saving mediator root");
 
-        std::fs::remove_file(tmp_dir.path().join(Store::ROOT_KEY_FILE))
+        std::fs::remove_file(env.path().join(Store::ROOT_KEY_FILE))
             .expect("failed deleting the pem file");
 
         assert!(matches!(
-            store.load_mediator_root(),
+            env.store.load_mediator_root(),
             Err(StoreError::Inconsistent(_))
         ));
     }
 
     #[test]
     fn key_without_certificate_is_inconsistent() {
-        let (store, tmp_dir) = test_store();
-        let (_, key_pair) = test_root();
+        let env = TestEnv::new();
+        let (_, key_pair) = self_signed_root();
 
         std::fs::write(
-            tmp_dir.path().join(Store::ROOT_KEY_FILE),
+            env.path().join(Store::ROOT_KEY_FILE),
             key_pair.serialize_pem(),
         )
         .expect("failed writing key file");
 
         assert!(matches!(
-            store.load_mediator_root(),
+            env.store.load_mediator_root(),
             Err(StoreError::Inconsistent(_))
         ));
     }
 
     #[test]
     fn added_roots_are_listed() {
-        let (root_ca_cert_1, _) = test_root();
-        let (root_ca_cert_2, _) = test_root();
-        let (store, _tmp_dir) = test_store();
+        let env = TestEnv::new();
+        let (root_ca_cert_1, _) = self_signed_root();
+        let (root_ca_cert_2, _) = self_signed_root();
 
         let label_1 = "Test Root Certificate 1";
         let label_2 = "Test Root Certificate 2";
 
-        let root_1_id = store
+        let root_1_id = env
+            .store
             .add_enrollment_root(label_1, &root_ca_cert_1)
             .expect("failed adding enrollment root");
-
-        let root_2_id = store
+        let root_2_id = env
+            .store
             .add_enrollment_root(label_2, &root_ca_cert_2)
             .expect("failed adding enrollment root");
 
         assert_eq!(
-            store
+            env.store
                 .list_enrollment_roots()
                 .expect("failed getting enrollment roots"),
             vec![
@@ -445,29 +414,28 @@ mod tests {
                     label: label_2.to_string()
                 }
             ]
-        )
+        );
     }
 
     #[test]
     fn duplicate_root_is_rejected() {
-        let (root_ca_cert, _) = test_root();
-        let (store, _tmp_dir) = test_store();
+        let env = TestEnv::new();
+        let (root_ca_cert, _) = self_signed_root();
+        let label = "Test Root Certificate";
 
-        let test_label = "Test Root Certificate";
-
-        store
-            .add_enrollment_root(test_label, &root_ca_cert)
-            .expect("failed adding enrollment rool");
+        env.store
+            .add_enrollment_root(label, &root_ca_cert)
+            .expect("failed adding enrollment root");
 
         assert!(matches!(
-            store.add_enrollment_root(test_label, &root_ca_cert),
+            env.store.add_enrollment_root(label, &root_ca_cert),
             Err(StoreError::AlreadyExists(_))
         ));
     }
 
     #[test]
     fn audit_log_roundtrips() {
-        let (store, _tmp_dir) = test_store();
+        let env = TestEnv::new();
         let at = OffsetDateTime::from(test_time());
 
         let root_created = AuditRecord {
@@ -477,31 +445,35 @@ mod tests {
         };
         let root_trusted = AuditRecord {
             at,
-            actor: actor(),
+            actor: administrator(),
             event: AuditEvent::EnrollmentRootTrusted {
                 id: 1,
                 label: "Test Root".to_string(),
             },
         };
 
-        store
+        env.store
             .append_audit(&root_created)
             .expect("failed appending first record");
-        store
+        env.store
             .append_audit(&root_trusted)
             .expect("failed appending second record");
 
         assert_eq!(
-            store.read_audit_log().expect("failed reading audit log"),
+            env.store
+                .read_audit_log()
+                .expect("failed reading audit log"),
             vec![root_created, root_trusted]
         );
     }
 
     #[test]
     fn missing_audit_log_is_empty() {
-        let tmp_dir = tempfile::tempdir().expect("failed creating tmp dir");
-        let store = Store::open(tmp_dir.path()).expect("failed opening store");
-        let log = store.read_audit_log().expect("failed reading audit log");
+        let env = TestEnv::new();
+        let log = env
+            .store
+            .read_audit_log()
+            .expect("failed reading audit log");
         assert!(log.is_empty());
     }
 }

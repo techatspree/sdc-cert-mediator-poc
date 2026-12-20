@@ -6,7 +6,7 @@
 
 use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use pki_common::{
@@ -14,6 +14,14 @@ use pki_common::{
     create_crl, create_root_ca, generate_key_pair, issue_certificate,
 };
 use rustls_pki_types::{CertificateDer, CertificateRevocationListDer};
+
+/// Fixed start time shared by all tests (2026-02-01 00:00:00 UTC).
+///
+/// Whole seconds only, so it survives a round trip through RFC 3339 and
+/// X.509 time encodings unchanged.
+pub fn test_time() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_769_904_000)
+}
 
 /// EKU OID that marks an enrollment certificate.
 ///
@@ -163,18 +171,12 @@ impl TestCa {
 
 #[cfg(test)]
 mod tests {
-    use std::time::UNIX_EPOCH;
-
     use x509_parser::{
         asn1_rs::FromDer, certificate::X509Certificate, num_bigint::BigUint,
         revocation_list::CertificateRevocationList,
     };
 
     use super::*;
-
-    fn test_time() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(1_769_904_000)
-    }
 
     #[test]
     fn serials_are_unique() {
