@@ -46,12 +46,12 @@ impl TestEnv {
     }
 
     /// The data directory of the store.
-    pub fn path(&self) -> &Path {
+    pub fn data_dir(&self) -> &Path {
         self.dir.path()
     }
 
     /// Stores a fresh self-signed root as enrollment root and returns its id.
-    pub fn enrollment_root_id(&self) -> i64 {
+    pub fn create_enrollment_root(&self) -> i64 {
         let (certificate, _) = self_signed_root();
         self.store
             .add_enrollment_root("Test Enrollment Root", &certificate)
@@ -59,8 +59,8 @@ impl TestEnv {
     }
 
     /// Stores `identity` as approved under a fresh enrollment root.
-    pub fn allowed_identity(&self, identity: &str) -> KnownIdentity {
-        let root_id = self.enrollment_root_id();
+    pub fn create_approved_identity(&self, identity: &str) -> KnownIdentity {
+        let root_id = self.create_enrollment_root();
         let identity = KnownIdentity {
             enrollment_root_id: root_id,
             identity: identity.to_string(),
@@ -68,8 +68,8 @@ impl TestEnv {
         };
 
         self.store
-            .allow_identity(&identity.identity, root_id)
-            .expect("failed adding allowed identity");
+            .create_or_approve_identity(&identity.identity, root_id)
+            .expect("failed creating approved identity");
 
         identity
     }
@@ -83,7 +83,7 @@ pub(crate) fn administrator() -> Actor {
 }
 
 /// Settings for the mediator root.
-pub(crate) fn root_config() -> MediatorRootConfig {
+pub(crate) fn mediator_root_config() -> MediatorRootConfig {
     MediatorRootConfig {
         organization: "Test Organization".to_string(),
         common_name: "Test Mediator".to_string(),

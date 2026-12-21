@@ -15,7 +15,7 @@ use x509_parser::{
 
 use crate::{
     Oid,
-    parse::{ParseError, decode_eku, single_common_name},
+    parse::{ParseError, decode_extended_key_usages, single_common_name},
 };
 
 /// Supported key and signature algorithms.
@@ -260,7 +260,7 @@ pub fn parse_certificate(
         .get_extension_unique(&OID_X509_EXT_EXTENDED_KEY_USAGE)
         .map_err(|_| CertificateError::Malformed)?
     {
-        Some(extension) => decode_eku(extension.value)?,
+        Some(extension) => decode_extended_key_usages(extension.value)?,
         None => Vec::new(),
     };
 

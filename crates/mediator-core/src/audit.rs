@@ -38,20 +38,20 @@ pub enum AuditEvent {
         reason: String,
     },
     /// An identity was approved: newly added or approved again (R9).
-    IdentityAllowed {
-        /// The allowed identity, i.e. the common name of the participant.
+    IdentityApproved {
+        /// The approved identity, i.e. the common name of the participant.
         identity: String,
         /// The enrollment root the identity's chain must end at (E13).
         enrollment_root_id: i64,
     },
-    /// An identity was removed from the allowed identities (R9). It stays
+    /// The approval of an identity was withdrawn (R9). It stays
     /// known as not approved.
-    IdentityRemoved {
-        /// The removed identity.
+    IdentityApprovalWithdrawn {
+        /// The identity whose approval was withdrawn.
         identity: String,
     },
     /// Approving an identity was rejected.
-    IdentityRejected {
+    IdentityApprovalRejected {
         /// The identity that was to be added.
         identity: String,
         /// Why the identity was rejected.

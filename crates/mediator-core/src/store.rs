@@ -33,7 +33,7 @@ pub enum StoreError {
     Inconsistent(&'static str),
     /// An entry that must be unique is already stored.
     AlreadyExists(String),
-    /// Serde Logging Tool returned an error.
+    /// An audit record could not be serialized or parsed.
     Json(serde_json::Error),
     /// An entry that another entry refers to does not exist.
     NotFound(String),
@@ -109,8 +109,8 @@ pub struct EnrollmentRoot {
 /// An identity on the list of known identities, bound to one enrollment
 /// root (E13).
 ///
-/// The approved entries form the list of allowed identities (R8, R9). An
-/// identity removed from it stays known as not approved, so the mediator
+/// The approved entries form the list of approved identities (R8, R9). An
+/// identity whose approval is withdrawn stays known as not approved, so the mediator
 /// rejects it without a pending state (UC3-A2).
 #[derive(Debug, PartialEq, Clone)]
 pub struct KnownIdentity {
@@ -118,7 +118,7 @@ pub struct KnownIdentity {
     pub identity: String,
     /// The enrollment root the identity's chain must end at.
     pub enrollment_root_id: i64,
-    /// Whether the identity is allowed to enroll.
+    /// Whether the identity is approved for enrollment.
     pub approved: bool,
 }
 
@@ -293,19 +293,19 @@ impl Store {
         Ok(roots)
     }
 
-    /// Removes `identity` from the allowed identities. It stays known as not
+    /// Withdraws the approval of `identity`. It stays known as not
     /// approved. Returns `true` if it was approved before, `false` if
     /// it was unknown or already not approved.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] if writing fails.
-    pub fn remove_allowed_identity(&self, identity: &str) -> Result<bool, StoreError> {
-        let removed = self.conn.execute(
+    pub fn withdraw_identity_approval(&self, identity: &str) -> Result<bool, StoreError> {
+        let withdrawn = self.conn.execute(
             "UPDATE known_identity SET approved = 0 WHERE identity = ?1 AND approved = 1",
             [identity],
         )?;
-        Ok(removed > 0)
+        Ok(withdrawn > 0)
     }
 
     /// Returns the known identity `identity`, approved or not, or `None` if
@@ -314,7 +314,7 @@ impl Store {
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] if reading fails.
-    pub fn known_identity(&self, identity: &str) -> Result<Option<KnownIdentity>, StoreError> {
+    pub fn find_identity(&self, identity: &str) -> Result<Option<KnownIdentity>, StoreError> {
         self.conn
             .query_row(
                 "SELECT identity, enrollment_root_id, approved FROM known_identity WHERE identity = ?1",
@@ -330,7 +330,7 @@ impl Store {
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] if reading fails.
-    pub fn list_allowed_identities(&self) -> Result<Vec<KnownIdentity>, StoreError> {
+    pub fn list_approved_identities(&self) -> Result<Vec<KnownIdentity>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT identity, enrollment_root_id, approved FROM known_identity WHERE approved = 1 ORDER BY identity",
         )?;
@@ -340,7 +340,7 @@ impl Store {
         Ok(identities)
     }
 
-    /// Allows `identity` to enroll, bound to the enrollment root
+    /// Approves `identity` for enrollment, bound to the enrollment root
     /// `enrollment_root_id`. A new identity is added, a known but not
     /// approved one is approved again.
     ///
@@ -349,7 +349,7 @@ impl Store {
     /// Returns [`StoreError::AlreadyExists`] if the identity is already
     /// approved, [`StoreError::NotFound`] if no enrollment root with that id
     /// exists, and [`StoreError::Sqlite`] if writing fails.
-    pub fn allow_identity(
+    pub fn create_or_approve_identity(
         &self,
         identity: &str,
         enrollment_root_id: i64,
@@ -408,7 +408,7 @@ impl Store {
     ///
     /// Returns [`StoreError::Io`] if the file cannot be read and
     /// [`StoreError::Json`] if a line is not a valid record.
-    pub fn read_audit_log(&self) -> Result<Vec<AuditRecord>, StoreError> {
+    pub fn read_audit_records(&self) -> Result<Vec<AuditRecord>, StoreError> {
         let content = match std::fs::read_to_string(self.data_dir.join(Self::AUDIT_LOG_FILE)) {
             Ok(res) => res,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -440,12 +440,11 @@ mod tests {
     use super::*;
     use crate::{
         audit::{Actor, AuditEvent},
-        store::KnownIdentity,
         test_support::{TestEnv, administrator, self_signed_root},
     };
 
     #[test]
-    fn empty_store_has_no_root() {
+    fn empty_store_has_no_mediator_root() {
         let env = TestEnv::new();
         assert!(
             env.store
@@ -456,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_root_roundtrips() {
+    fn saved_mediator_root_roundtrips() {
         let env = TestEnv::new();
         let (root_ca_cert, root_key_pair) = self_signed_root();
 
@@ -486,7 +485,7 @@ mod tests {
             .save_mediator_root(&root_ca_cert, &root_key_pair)
             .expect("failed saving mediator root");
 
-        std::fs::remove_file(env.path().join(Store::ROOT_KEY_FILE))
+        std::fs::remove_file(env.data_dir().join(Store::ROOT_KEY_FILE))
             .expect("failed deleting the pem file");
 
         assert!(matches!(
@@ -501,7 +500,7 @@ mod tests {
         let (_, key_pair) = self_signed_root();
 
         std::fs::write(
-            env.path().join(Store::ROOT_KEY_FILE),
+            env.data_dir().join(Store::ROOT_KEY_FILE),
             key_pair.serialize_pem(),
         )
         .expect("failed writing key file");
@@ -513,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn added_roots_are_listed() {
+    fn added_enrollment_roots_are_listed() {
         let env = TestEnv::new();
         let (root_ca_cert_1, _) = self_signed_root();
         let (root_ca_cert_2, _) = self_signed_root();
@@ -550,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_root_is_rejected() {
+    fn duplicate_enrollment_root_is_rejected() {
         let env = TestEnv::new();
         let (root_ca_cert, _) = self_signed_root();
         let label = "Test Root Certificate";
@@ -593,7 +592,7 @@ mod tests {
 
         assert_eq!(
             env.store
-                .read_audit_log()
+                .read_audit_records()
                 .expect("failed reading audit log"),
             vec![root_created, root_trusted]
         );
@@ -604,7 +603,7 @@ mod tests {
         let env = TestEnv::new();
         let log = env
             .store
-            .read_audit_log()
+            .read_audit_records()
             .expect("failed reading audit log");
         assert!(log.is_empty());
     }
@@ -613,38 +612,38 @@ mod tests {
     fn known_identity_roundtrips() {
         let env = TestEnv::new();
 
-        let identity_2 = env.allowed_identity("device-02");
-        let identity_1 = env.allowed_identity("device-01");
+        let known_2 = env.create_approved_identity("device-02");
+        let known_1 = env.create_approved_identity("device-01");
 
         assert_eq!(
             env.store
-                .known_identity(&identity_1.identity)
-                .expect("failed reading allowed identity"),
-            Some(identity_1.clone())
+                .find_identity(&known_1.identity)
+                .expect("failed finding identity"),
+            Some(known_1.clone())
         );
         assert_eq!(
             env.store
-                .known_identity(&identity_2.identity)
-                .expect("failed reading allowed identity"),
-            Some(identity_2.clone())
+                .find_identity(&known_2.identity)
+                .expect("failed finding identity"),
+            Some(known_2.clone())
         );
 
         assert_eq!(
             env.store
-                .list_allowed_identities()
-                .expect("failed loading allowed identities list"),
-            vec![identity_1, identity_2]
+                .list_approved_identities()
+                .expect("failed listing approved identities"),
+            vec![known_1, known_2]
         );
     }
 
     #[test]
     fn duplicate_identity_is_rejected() {
         let env = TestEnv::new();
-        let identity = env.allowed_identity("device-01");
+        let known = env.create_approved_identity("device-01");
 
         assert!(matches!(
             env.store
-                .allow_identity(&identity.identity, identity.enrollment_root_id),
+                .create_or_approve_identity(&known.identity, known.enrollment_root_id),
             Err(StoreError::AlreadyExists(_))
         ));
     }
@@ -653,73 +652,73 @@ mod tests {
     fn identity_needs_existing_root() {
         let env = TestEnv::new();
         assert!(matches!(
-            env.store.allow_identity("device-01", 42),
+            env.store.create_or_approve_identity("device-01", 42),
             Err(StoreError::NotFound(_))
         ));
     }
 
     #[test]
-    fn unknown_identity_is_not_known() {
+    fn unknown_identity_is_not_found() {
         let env = TestEnv::new();
         assert_eq!(
             env.store
-                .known_identity("device-01")
-                .expect("failed reading known identity"),
+                .find_identity("device-01")
+                .expect("failed finding identity"),
             None
         );
     }
 
     #[test]
-    fn removed_identity_stays_known() {
+    fn withdrawn_identity_stays_known() {
         let env = TestEnv::new();
-        let identity = env.allowed_identity("device-01");
+        let known = env.create_approved_identity("device-01");
 
-        let removed = env
+        let withdrawn = env
             .store
-            .remove_allowed_identity(&identity.identity)
-            .expect("failed removing identity");
+            .withdraw_identity_approval(&known.identity)
+            .expect("failed withdrawing identity approval");
 
-        assert!(removed);
+        assert!(withdrawn);
         assert!(
             env.store
-                .list_allowed_identities()
-                .expect("failed fetching list of allowed identities")
+                .list_approved_identities()
+                .expect("failed listing approved identities")
                 .is_empty()
         );
         assert_eq!(
             env.store
-                .known_identity(&identity.identity)
-                .expect("failed reading known identity"),
+                .find_identity(&known.identity)
+                .expect("failed finding identity"),
             Some(KnownIdentity {
                 approved: false,
-                ..identity
+                ..known
             })
         );
     }
 
     #[test]
-    fn removed_identity_can_be_allowed_again() {
+    fn withdrawn_identity_can_be_approved_again() {
         let env = TestEnv::new();
-        let identity = env.allowed_identity("device-01");
+        let known = env.create_approved_identity("device-01");
         env.store
-            .remove_allowed_identity(&identity.identity)
-            .expect("failed removing identity");
+            .withdraw_identity_approval(&known.identity)
+            .expect("failed withdrawing identity approval");
 
         env.store
-            .allow_identity(&identity.identity, identity.enrollment_root_id)
-            .expect("failed allowing identity again");
+            .create_or_approve_identity(&known.identity, known.enrollment_root_id)
+            .expect("failed approving identity again");
 
         assert_eq!(
             env.store
-                .known_identity(&identity.identity)
-                .expect("failed reading known identity"),
-            Some(identity.clone())
+                .find_identity(&known.identity)
+                .expect("failed finding identity"),
+            Some(known.clone())
         );
         assert_eq!(
             env.store
-                .list_allowed_identities()
-                .expect("failed fetching list of allowed identities"),
-            vec![identity]
+                .list_approved_identities()
+                .expect("failed listing approved identities"),
+            vec![known]
         );
     }
 }

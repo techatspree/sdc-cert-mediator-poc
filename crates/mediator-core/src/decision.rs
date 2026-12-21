@@ -192,7 +192,7 @@ pub fn trust_enrollment_root(
     }
 }
 
-/// Allows `identity` to enroll, bound to the enrollment root
+/// Approves `identity` for enrollment, bound to the enrollment root
 /// `enrollment_root_id` (R9, E13), and records the decision in the audit
 /// trail. A known but not approved identity is approved again.
 ///
@@ -205,20 +205,20 @@ pub fn trust_enrollment_root(
 /// identity is already approved, with [`StoreError::NotFound`] if the
 /// enrollment root does not exist, and with another variant if storing or
 /// logging fails.
-pub fn allow_identity(
+pub fn create_or_approve_identity(
     store: &Store,
     identity: &str,
     enrollment_root_id: i64,
     clock: &dyn Clock,
     actor: Actor,
 ) -> Result<(), DecisionError> {
-    match store.allow_identity(identity, enrollment_root_id) {
+    match store.create_or_approve_identity(identity, enrollment_root_id) {
         Ok(()) => {
             audit(
                 store,
                 clock,
                 actor,
-                AuditEvent::IdentityAllowed {
+                AuditEvent::IdentityApproved {
                     identity: identity.to_string(),
                     enrollment_root_id,
                 },
@@ -230,7 +230,7 @@ pub fn allow_identity(
                 store,
                 clock,
                 actor,
-                AuditEvent::IdentityRejected {
+                AuditEvent::IdentityApprovalRejected {
                     identity: identity.to_string(),
                     reason: e.to_string(),
                 },
@@ -241,7 +241,7 @@ pub fn allow_identity(
     }
 }
 
-/// Removes `identity` from the allowed identities (R9) and records the
+/// Withdraws the approval of `identity` (R9) and records the
 /// decision in the audit trail. The identity stays known as not approved,
 /// so later enrollment requests are rejected without a pending state.
 ///
@@ -250,25 +250,25 @@ pub fn allow_identity(
 ///
 /// # Errors
 ///
-/// Returns [`DecisionError::Store`] if removing or logging fails.
-pub fn remove_identity(
+/// Returns [`DecisionError::Store`] if withdrawing or logging fails.
+pub fn withdraw_identity_approval(
     store: &Store,
     identity: &str,
     clock: &dyn Clock,
     actor: Actor,
 ) -> Result<bool, DecisionError> {
-    let removed = store.remove_allowed_identity(identity)?;
-    if removed {
+    let withdrawn = store.withdraw_identity_approval(identity)?;
+    if withdrawn {
         audit(
             store,
             clock,
             actor,
-            AuditEvent::IdentityRemoved {
+            AuditEvent::IdentityApprovalWithdrawn {
                 identity: identity.to_string(),
             },
         )?;
     }
-    Ok(removed)
+    Ok(withdrawn)
 }
 
 fn audit(
@@ -289,18 +289,20 @@ mod tests {
     use super::*;
     use crate::{
         store::EnrollmentRoot,
-        test_support::{TestEnv, administrator, garbage_certificate, manufacturer_ca, root_config},
+        test_support::{
+            TestEnv, administrator, garbage_certificate, manufacturer_ca, mediator_root_config,
+        },
     };
 
     #[test]
-    fn root_survives_restart() {
+    fn mediator_root_survives_restart() {
         let env = TestEnv::new();
-        let created = load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+        let created = load_or_create_mediator_root(&env.store, &env.clock, &mediator_root_config())
             .expect("failed creating mediator root")
             .certificate;
 
         let env = env.reopen();
-        let loaded = load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+        let loaded = load_or_create_mediator_root(&env.store, &env.clock, &mediator_root_config())
             .expect("failed loading mediator root")
             .certificate;
 
@@ -330,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_root_survives_restart() {
+    fn trusted_enrollment_root_survives_restart() {
         let env = TestEnv::new();
         let ca = manufacturer_ca();
         let label = "Test Manufacturer";
@@ -383,9 +385,9 @@ mod tests {
     }
 
     #[test]
-    fn creating_root_is_audited() {
+    fn creating_mediator_root_is_audited() {
         let env = TestEnv::new();
-        load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+        load_or_create_mediator_root(&env.store, &env.clock, &mediator_root_config())
             .expect("failed creating mediator root");
 
         let expected = vec![AuditRecord {
@@ -394,21 +396,21 @@ mod tests {
             event: AuditEvent::MediatorRootCreated,
         }];
         assert_eq!(
-            env.store.read_audit_log().expect("failed loading log"),
+            env.store.read_audit_records().expect("failed loading log"),
             expected
         );
 
         // Loading the existing root is no decision and adds no record.
-        load_or_create_mediator_root(&env.store, &env.clock, &root_config())
+        load_or_create_mediator_root(&env.store, &env.clock, &mediator_root_config())
             .expect("failed loading mediator root");
         assert_eq!(
-            env.store.read_audit_log().expect("failed loading log"),
+            env.store.read_audit_records().expect("failed loading log"),
             expected
         );
     }
 
     #[test]
-    fn trusting_root_is_audited() {
+    fn trusting_enrollment_root_is_audited() {
         let env = TestEnv::new();
         let label = "Test Manufacturer Enrollment Root";
 
@@ -422,7 +424,7 @@ mod tests {
         .expect("failed trusting enrollment root");
 
         assert_eq!(
-            env.store.read_audit_log().expect("failed loading log"),
+            env.store.read_audit_records().expect("failed loading log"),
             vec![AuditRecord {
                 actor: administrator(),
                 at: OffsetDateTime::from(env.clock.now()),
@@ -435,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_root_is_audited() {
+    fn rejected_enrollment_root_is_audited() {
         let env = TestEnv::new();
         let ca = manufacturer_ca();
         let label = "Test Manufacturer Enrollment Root";
@@ -481,23 +483,23 @@ mod tests {
             },
         ];
         assert_eq!(
-            env.store.read_audit_log().expect("failed loading log"),
+            env.store.read_audit_records().expect("failed loading log"),
             expected
         );
     }
 
     #[test]
-    fn allowing_identity_is_audited() {
+    fn creating_approved_identity_is_audited() {
         let env = TestEnv::new();
-        let root_id = env.enrollment_root_id();
+        let root_id = env.create_enrollment_root();
         let identity = "device-01";
-        allow_identity(&env.store, identity, root_id, &env.clock, administrator())
-            .expect("failed allowing identity");
+        create_or_approve_identity(&env.store, identity, root_id, &env.clock, administrator())
+            .expect("failed approving identity");
 
         let audit_record = AuditRecord {
             actor: administrator(),
             at: OffsetDateTime::from(env.clock.now()),
-            event: AuditEvent::IdentityAllowed {
+            event: AuditEvent::IdentityApproved {
                 identity: identity.to_string(),
                 enrollment_root_id: root_id,
             },
@@ -505,101 +507,102 @@ mod tests {
 
         assert_eq!(
             env.store
-                .read_audit_log()
+                .read_audit_records()
                 .expect("failed reading audit log"),
             vec![audit_record]
         );
     }
 
     #[test]
-    fn removing_identity_is_audited() {
+    fn withdrawing_identity_approval_is_audited() {
         let env = TestEnv::new();
-        let identity = env.allowed_identity("device-01");
+        let known = env.create_approved_identity("device-01");
 
-        remove_identity(&env.store, &identity.identity, &env.clock, administrator())
-            .expect("failed removing identity");
+        withdraw_identity_approval(&env.store, &known.identity, &env.clock, administrator())
+            .expect("failed withdrawing identity approval");
 
         let audit_record = AuditRecord {
             actor: administrator(),
             at: OffsetDateTime::from(env.clock.now()),
-            event: AuditEvent::IdentityRemoved {
-                identity: identity.identity,
+            event: AuditEvent::IdentityApprovalWithdrawn {
+                identity: known.identity,
             },
         };
 
         assert_eq!(
             env.store
-                .read_audit_log()
+                .read_audit_records()
                 .expect("failed reading audit log"),
             vec![audit_record]
         );
     }
 
     #[test]
-    fn removing_unknown_identity_is_not_audited() {
+    fn withdrawing_unknown_identity_is_not_audited() {
         let env = TestEnv::new();
 
-        let identity_removed = remove_identity(&env.store, "garbage", &env.clock, administrator())
-            .expect("failed removing identity");
+        let approval_withdrawn =
+            withdraw_identity_approval(&env.store, "garbage", &env.clock, administrator())
+                .expect("failed withdrawing identity approval");
 
-        assert!(!identity_removed);
+        assert!(!approval_withdrawn);
 
         assert!(
             env.store
-                .read_audit_log()
+                .read_audit_records()
                 .expect("failed reading audit log")
                 .is_empty()
         );
     }
 
     #[test]
-    fn removing_removed_identity_is_not_audited() {
+    fn withdrawing_withdrawn_identity_is_not_audited() {
         let env = TestEnv::new();
-        let identity = env.allowed_identity("device-01");
+        let known = env.create_approved_identity("device-01");
         env.store
-            .remove_allowed_identity(&identity.identity)
-            .expect("failed removing identity");
+            .withdraw_identity_approval(&known.identity)
+            .expect("failed withdrawing identity approval");
 
-        let identity_removed =
-            remove_identity(&env.store, &identity.identity, &env.clock, administrator())
-                .expect("failed removing identity");
+        let approval_withdrawn =
+            withdraw_identity_approval(&env.store, &known.identity, &env.clock, administrator())
+                .expect("failed withdrawing identity approval");
 
-        assert!(!identity_removed);
+        assert!(!approval_withdrawn);
         assert!(
             env.store
-                .read_audit_log()
+                .read_audit_records()
                 .expect("failed reading audit log")
                 .is_empty()
         );
     }
 
     #[test]
-    fn allowing_removed_identity_again_is_audited() {
+    fn reapproving_withdrawn_identity_is_audited() {
         let env = TestEnv::new();
-        let identity = env.allowed_identity("device-01");
+        let known = env.create_approved_identity("device-01");
         env.store
-            .remove_allowed_identity(&identity.identity)
-            .expect("failed removing identity");
+            .withdraw_identity_approval(&known.identity)
+            .expect("failed withdrawing identity approval");
 
-        allow_identity(
+        create_or_approve_identity(
             &env.store,
-            &identity.identity,
-            identity.enrollment_root_id,
+            &known.identity,
+            known.enrollment_root_id,
             &env.clock,
             administrator(),
         )
-        .expect("failed allowing identity again");
+        .expect("failed approving identity again");
 
         assert_eq!(
             env.store
-                .read_audit_log()
+                .read_audit_records()
                 .expect("failed reading audit log"),
             vec![AuditRecord {
                 actor: administrator(),
                 at: OffsetDateTime::from(env.clock.now()),
-                event: AuditEvent::IdentityAllowed {
-                    identity: identity.identity,
-                    enrollment_root_id: identity.enrollment_root_id,
+                event: AuditEvent::IdentityApproved {
+                    identity: known.identity,
+                    enrollment_root_id: known.enrollment_root_id,
                 },
             }]
         );
@@ -615,20 +618,20 @@ mod tests {
         let audit_record = AuditRecord {
             actor: administrator(),
             at: OffsetDateTime::from(env.clock.now()),
-            event: AuditEvent::IdentityRejected {
+            event: AuditEvent::IdentityApprovalRejected {
                 identity: identity.to_string(),
                 reason: format!("not found: enrollment root id not found (id: {root_id})"),
             },
         };
 
         assert!(matches!(
-            allow_identity(&env.store, identity, root_id, &env.clock, administrator()),
+            create_or_approve_identity(&env.store, identity, root_id, &env.clock, administrator()),
             Err(DecisionError::Store(StoreError::NotFound(_)))
         ));
 
         assert_eq!(
             env.store
-                .read_audit_log()
+                .read_audit_records()
                 .expect("failed reading audit log"),
             vec![audit_record]
         );

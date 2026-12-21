@@ -49,7 +49,7 @@ pub(crate) fn single_common_name(subject: &X509Name) -> Result<String, ParseErro
 /// `ExtendedKeyUsage`. That type stores standard purposes such as clientAuth
 /// as booleans and only custom ones in `other`, so reading `other` alone
 /// would silently drop them. Decoding the raw value reports every OID alike.
-pub(crate) fn decode_eku(value: &[u8]) -> Result<Vec<Oid>, ParseError> {
+pub(crate) fn decode_extended_key_usages(value: &[u8]) -> Result<Vec<Oid>, ParseError> {
     let (rest, eku_oids) = Vec::<Asn1Oid>::from_der(value).map_err(|_| ParseError::Malformed)?;
 
     if !rest.is_empty() {

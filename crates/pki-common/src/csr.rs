@@ -14,7 +14,7 @@ use x509_parser::{
 
 use crate::{
     Oid,
-    parse::{ParseError, decode_eku, single_common_name},
+    parse::{ParseError, decode_extended_key_usages, single_common_name},
 };
 
 /// Contents of a certificate signing request created by [`create_csr`].
@@ -149,7 +149,7 @@ pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrErr
     // more than one instance of an extension in a certificate.
     let requested_extended_key_usages = match eku_extensions.as_slice() {
         [] => Vec::new(),
-        [ext] => decode_eku(ext.value)?,
+        [ext] => decode_extended_key_usages(ext.value)?,
         _ => return Err(CsrError::Malformed),
     };
 
