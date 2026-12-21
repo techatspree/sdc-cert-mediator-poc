@@ -1,6 +1,7 @@
 //! Audit trail of the mediator (E4): every decision with its time, the
 //! identity that caused it and its outcome. Stored as JSON lines by `store`.
 
+use pki_common::Oid;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -14,6 +15,12 @@ pub enum Actor {
     Administrator {
         /// Name of the administrator.
         name: String,
+    },
+    Participant {
+        /// Common name of the enrollment certificate, authenticated or only
+        /// claimed.
+        common_name: Option<String>,
+        authenticated: bool,
     },
 }
 
@@ -55,6 +62,19 @@ pub enum AuditEvent {
         /// The identity that was to be added.
         identity: String,
         /// Why the identity was rejected.
+        reason: String,
+    },
+    CertificateIssued {
+        serial: u64,
+        /// The extended key usages requested in the CSR, including those
+        /// dropped by R29. The granted ones can be read from the certificate
+        /// stored under `serial`. The CSR itself is not stored, so only this
+        /// field keeps what was requested, and both together show what the
+        /// filter removed, down to an empty result.
+        requested_extended_key_usages: Vec<Oid>,
+    },
+    EnrollmentPending,
+    EnrollmentRejected {
         reason: String,
     },
 }
