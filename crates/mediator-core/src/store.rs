@@ -163,6 +163,11 @@ impl Store {
                 -- boolean: whether the identity is approved
                 approved           INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS issued_certificate (
+                serial      INTEGER PRIMARY KEY CHECK (serial > 0),
+                identity    TEXT NOT NULL,
+                certificate BLOB NOT NULL
+            );
             ",
         )?;
 
@@ -383,6 +388,42 @@ impl Store {
         }
     }
 
+    pub fn next_serial(&self) -> Result<u64, StoreError> {
+        // No race between this read and `save_issued_certificate`: `Store`
+        // holds a single connection and is not `Sync`, so the server (M3) has
+        // to put it behind a mutex anyway. Should that change, the primary
+        // key still rejects a duplicate serial with `AlreadyExists`.
+        self.conn
+            .query_row(
+                "SELECT COALESCE(MAX(serial), 0) + 1 FROM issued_certificate",
+                [],
+                |row| row.get::<_, u64>(0),
+            )
+            .map_err(StoreError::Sqlite)
+    }
+
+    pub fn save_issued_certificate(
+        &self,
+        serial: u64,
+        identity: &str,
+        certificate: &CertificateDer,
+    ) -> Result<(), StoreError> {
+        match self.conn.execute(
+            "INSERT INTO issued_certificate (serial, identity, certificate) VALUES (?1, ?2, ?3)",
+            rusqlite::params![serial, identity, certificate.as_ref()],
+        ) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+            {
+                Err(StoreError::AlreadyExists(format!(
+                    "certificate serial already stored (serial: {serial})"
+                )))
+            }
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(()),
+        }
+    }
+
     /// Appends `record` as one JSON line to the audit log file.
     ///
     /// # Errors
@@ -440,7 +481,7 @@ mod tests {
     use super::*;
     use crate::{
         audit::{Actor, AuditEvent},
-        test_support::{TestEnv, administrator, self_signed_root},
+        test_support::{TestEnv, administrator, garbage_certificate, self_signed_root},
     };
 
     #[test]
@@ -720,5 +761,37 @@ mod tests {
                 .expect("failed listing approved identities"),
             vec![known]
         );
+    }
+
+    #[test]
+    fn saving_certificate_advances_serial() {
+        let env = TestEnv::new();
+        let serial = env.store.next_serial().expect("failed getting next serial");
+
+        assert_eq!(serial, 1);
+
+        env.store
+            .save_issued_certificate(serial, "garbage", &garbage_certificate())
+            .expect("failed saving issued certificate");
+
+        assert_eq!(
+            env.store.next_serial().expect("failed getting next serial"),
+            2
+        );
+    }
+
+    #[test]
+    fn duplicate_serial_is_rejected() {
+        let env = TestEnv::new();
+        // The store does not inspect the certificate.
+        env.store
+            .save_issued_certificate(1, "device-01", &garbage_certificate())
+            .expect("failed saving issued certificate");
+
+        assert!(matches!(
+            env.store
+                .save_issued_certificate(1, "device-02", &garbage_certificate()),
+            Err(StoreError::AlreadyExists(_))
+        ));
     }
 }
