@@ -37,15 +37,23 @@ pub enum AuditEvent {
         /// Why the root was rejected.
         reason: String,
     },
+    /// An identity was added to the allowed identities (R9).
     IdentityAllowed {
+        /// The allowed identity, i.e. the common name of the participant.
         identity: String,
+        /// The enrollment root the identity's chain must end at (E13).
         enrollment_root_id: i64,
     },
+    /// An identity was removed from the allowed identities (R9).
     IdentityRemoved {
+        /// The removed identity.
         identity: String,
     },
+    /// Adding an identity to the allowed identities was rejected.
     IdentityRejected {
+        /// The identity that was to be added.
         identity: String,
+        /// Why the identity was rejected.
         reason: String,
     },
 }

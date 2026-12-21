@@ -217,7 +217,18 @@ impl From<ParseError> for CertificateError {
     }
 }
 
-/// The parts of a certificate needed by the mediator.
+/// The parts of a certificate needed by the mediator: the common name as
+/// device identity and the extended key usages to look for the enrollment
+/// OID.
+///
+/// Everything else is left out on purpose. Signature, issuer, validity
+/// period and CA constraints are checked by chain validation (webpki).
+/// Exposing them here as well would create a second source of truth
+/// that could disagree with that check. The public key is not needed,
+/// since an issued certificate takes its key from the CSR.
+///
+/// The values are read without verification and are only meaningful
+/// after the chain has been validated.
 #[derive(Debug)]
 pub struct ParsedCertificate {
     /// The single common name of the subject.
@@ -506,7 +517,7 @@ mod tests {
         let (certificate, _) = issue_test_certificate();
         let parsed = parse_certificate(&certificate).expect("failed parsing certificate");
         assert_eq!(parsed.extended_key_usages, test_ekus());
-        assert_eq!(parsed.common_name, TEST_COMMON_NAME)
+        assert_eq!(parsed.common_name, TEST_COMMON_NAME);
     }
 
     #[test]

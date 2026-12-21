@@ -1,4 +1,4 @@
-//! Parsing helpers shared by CSRs and certificates
+//! Parsing helpers shared by CSRs and certificates.
 
 use x509_parser::{
     asn1_rs::{FromDer, Oid as Asn1Oid},
@@ -14,8 +14,8 @@ pub(crate) enum ParseError {
     /// The subject contains more than one common name, so the identity is
     /// not unique.
     AmbiguousCommonName,
-    /// The input is not valid DER, has trailing bytes, or uses OID arcs
-    /// larger than `u64`.
+    /// The input is not valid DER, has trailing bytes, uses OID arcs larger
+    /// than `u64`, or contains a common name that is not a valid string.
     Malformed,
 }
 

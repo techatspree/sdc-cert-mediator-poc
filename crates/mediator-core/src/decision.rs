@@ -192,6 +192,19 @@ pub fn trust_enrollment_root(
     }
 }
 
+/// Allows `identity` to enroll, bound to the enrollment root
+/// `enrollment_root_id` (R9, E13), and records the decision in the audit
+/// trail.
+///
+/// A rejection is recorded as well and still returned as an error, so the
+/// caller learns why the identity was not added.
+///
+/// # Errors
+///
+/// Returns [`DecisionError::Store`] with [`StoreError::AlreadyExists`] if the
+/// identity is already allowed, with [`StoreError::NotFound`] if the
+/// enrollment root does not exist, and with another variant if storing or
+/// logging fails.
 pub fn allow_identity(
     store: &Store,
     identity: &str,
@@ -228,6 +241,15 @@ pub fn allow_identity(
     }
 }
 
+/// Removes `identity` from the allowed identities (R9) and records the
+/// decision in the audit trail.
+///
+/// Returns `false` if the identity was not allowed. Nothing was decided
+/// then, so nothing is recorded.
+///
+/// # Errors
+///
+/// Returns [`DecisionError::Store`] if removing or logging fails.
 pub fn remove_identity(
     store: &Store,
     identity: &str,

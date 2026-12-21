@@ -14,7 +14,7 @@ use std::{
 };
 
 use pki_common::KeyPair;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row};
 use rustls_pki_types::CertificateDer;
 
 use crate::audit::AuditRecord;
@@ -35,6 +35,7 @@ pub enum StoreError {
     AlreadyExists(String),
     /// Serde Logging Tool returned an error.
     Json(serde_json::Error),
+    /// An entry that another entry refers to does not exist.
     NotFound(String),
 }
 
@@ -50,7 +51,7 @@ impl std::fmt::Display for StoreError {
             Self::Inconsistent(msg) => write!(f, "inconsistency error: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "duplication error: {msg}"),
             Self::Json(_) => write!(f, "logging error"),
-            Self::NotFound(_) => write!(f, "not found error"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
         }
     }
 }
@@ -105,9 +106,12 @@ pub struct EnrollmentRoot {
     pub certificate: CertificateDer<'static>,
 }
 
-#[derive(Debug, PartialEq)]
+/// An identity that may enroll (R8, R9), bound to one enrollment root (E13).
+#[derive(Debug, PartialEq, Clone)]
 pub struct AllowedIdentity {
+    /// The identity, i.e. the common name of the participant.
     pub identity: String,
+    /// The enrollment root the identity's chain must end at.
     pub enrollment_root_id: i64,
 }
 
@@ -280,6 +284,14 @@ impl Store {
         Ok(roots)
     }
 
+    /// Adds `identity` to the allowed identities, bound to the enrollment
+    /// root `enrollment_root_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] if the identity is already
+    /// allowed, [`StoreError::NotFound`] if no enrollment root with that id
+    /// exists, and [`StoreError::Sqlite`] if writing fails.
     pub fn add_allowed_identity(
         &self,
         identity: &str,
@@ -310,6 +322,12 @@ impl Store {
         }
     }
 
+    /// Removes `identity` from the allowed identities. Returns `true` if it
+    /// was allowed before, `false` if there was nothing to remove.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if writing fails.
     pub fn remove_allowed_identity(&self, identity: &str) -> Result<bool, StoreError> {
         let removed = self.conn.execute(
             "DELETE FROM allowed_identity WHERE identity = ?1",
@@ -318,33 +336,34 @@ impl Store {
         Ok(removed > 0)
     }
 
+    /// Returns the allowed identity `identity`, or `None` if it is not
+    /// allowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if reading fails.
     pub fn allowed_identity(&self, identity: &str) -> Result<Option<AllowedIdentity>, StoreError> {
         self.conn
             .query_row(
                 "SELECT identity, enrollment_root_id FROM allowed_identity WHERE identity = ?1",
                 [identity],
-                |row| {
-                    Ok(AllowedIdentity {
-                        identity: row.get(0)?,
-                        enrollment_root_id: row.get(1)?,
-                    })
-                },
+                identity_from_row,
             )
             .optional()
             .map_err(StoreError::Sqlite)
     }
 
+    /// Returns all allowed identities, sorted by identity (R8).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if reading fails.
     pub fn list_allowed_identities(&self) -> Result<Vec<AllowedIdentity>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT identity, enrollment_root_id FROM allowed_identity ORDER BY identity",
         )?;
         let identities = stmt
-            .query_map([], |row| {
-                Ok(AllowedIdentity {
-                    identity: row.get(0)?,
-                    enrollment_root_id: row.get(1)?,
-                })
-            })?
+            .query_map([], identity_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(identities)
     }
@@ -386,6 +405,15 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(records)
     }
+}
+
+/// Maps a row of `SELECT identity, enrollment_root_id` to an
+/// [`AllowedIdentity`].
+fn identity_from_row(row: &Row) -> rusqlite::Result<AllowedIdentity> {
+    Ok(AllowedIdentity {
+        identity: row.get(0)?,
+        enrollment_root_id: row.get(1)?,
+    })
 }
 
 #[cfg(test)]
