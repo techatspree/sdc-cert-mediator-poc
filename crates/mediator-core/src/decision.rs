@@ -462,4 +462,99 @@ mod tests {
             expected
         );
     }
+
+    #[test]
+    fn allowing_identity_is_audited() {
+        let env = TestEnv::new();
+        let root_id = env.enrollment_root_id();
+        let identity = "device-01";
+        allow_identity(&env.store, identity, root_id, &env.clock, administrator())
+            .expect("failed allowing identity");
+
+        let audit_record = AuditRecord {
+            actor: administrator(),
+            at: OffsetDateTime::from(env.clock.now()),
+            event: AuditEvent::IdentityAllowed {
+                identity: identity.to_string(),
+                enrollment_root_id: root_id,
+            },
+        };
+
+        assert_eq!(
+            env.store
+                .read_audit_log()
+                .expect("failed reading audit log"),
+            vec![audit_record]
+        );
+    }
+
+    #[test]
+    fn removing_identity_is_audited() {
+        let env = TestEnv::new();
+        let identity = env.allowed_identity("device-01");
+
+        remove_identity(&env.store, &identity.identity, &env.clock, administrator())
+            .expect("failed removing identity");
+
+        let audit_record = AuditRecord {
+            actor: administrator(),
+            at: OffsetDateTime::from(env.clock.now()),
+            event: AuditEvent::IdentityRemoved {
+                identity: identity.identity,
+            },
+        };
+
+        assert_eq!(
+            env.store
+                .read_audit_log()
+                .expect("failed reading audit log"),
+            vec![audit_record]
+        );
+    }
+
+    #[test]
+    fn removing_unknown_identity_is_not_audited() {
+        let env = TestEnv::new();
+
+        let identity_removed = remove_identity(&env.store, "garbage", &env.clock, administrator())
+            .expect("failed removing identity");
+
+        assert!(!identity_removed);
+
+        assert!(
+            env.store
+                .read_audit_log()
+                .expect("failed reading audit log")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejected_identity_is_audited() {
+        let env = TestEnv::new();
+
+        let identity = "device-01";
+        let root_id = 42;
+
+        let audit_record = AuditRecord {
+            actor: administrator(),
+            at: OffsetDateTime::from(env.clock.now()),
+            event: AuditEvent::IdentityRejected {
+                identity: identity.to_string(),
+                reason: format!("not found: enrollment root id not found (id: {root_id})"),
+            },
+        };
+
+        assert!(matches!(
+            allow_identity(&env.store, identity, root_id, &env.clock, administrator()),
+            Err(DecisionError::Store(StoreError::NotFound(_)))
+        ));
+
+        assert_eq!(
+            env.store
+                .read_audit_log()
+                .expect("failed reading audit log"),
+            vec![ audit_record ]
+        );
+    }
 }

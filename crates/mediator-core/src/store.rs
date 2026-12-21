@@ -563,4 +563,71 @@ mod tests {
             .expect("failed reading audit log");
         assert!(log.is_empty());
     }
+
+    #[test]
+    fn allowed_identity_roundtrips() {
+        let env = TestEnv::new();
+
+        let identity_2 = env.allowed_identity("device-02");
+        let identity_1 = env.allowed_identity("device-01");
+
+        assert_eq!(
+            env.store
+                .allowed_identity(&identity_1.identity)
+                .expect("failed reading allowed identity"),
+            Some(identity_1.clone())
+        );
+        assert_eq!(
+            env.store
+                .allowed_identity(&identity_2.identity)
+                .expect("failed reading allowed identity"),
+            Some(identity_2.clone())
+        );
+
+        assert_eq!(
+            env.store
+                .list_allowed_identities()
+                .expect("failed loading allowed identities list"),
+            vec![identity_1, identity_2]
+        );
+    }
+
+    #[test]
+    fn duplicate_identity_is_rejected() {
+        let env = TestEnv::new();
+        let identity = env.allowed_identity("device-01");
+
+        assert!(matches!(
+            env.store
+                .add_allowed_identity(&identity.identity, identity.enrollment_root_id),
+            Err(StoreError::AlreadyExists(_))
+        ));
+    }
+
+    #[test]
+    fn identity_needs_existing_root() {
+        let env = TestEnv::new();
+        assert!(matches!(
+            env.store.add_allowed_identity("device-01", 42),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn removed_identity_is_gone() {
+        let env = TestEnv::new();
+
+        let identity = env.allowed_identity("device-01");
+
+        env.store
+            .remove_allowed_identity(&identity.identity)
+            .expect("failed removing identity");
+
+        assert!(
+            env.store
+                .list_allowed_identities()
+                .expect("failed fetching list of allowed identities")
+                .is_empty()
+        );
+    }
 }

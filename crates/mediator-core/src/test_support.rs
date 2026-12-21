@@ -9,7 +9,11 @@ use pki_common::{
 use rustls_pki_types::CertificateDer;
 use tempfile::TempDir;
 
-use crate::{audit::Actor, decision::MediatorRootConfig, store::Store};
+use crate::{
+    audit::Actor,
+    decision::MediatorRootConfig,
+    store::{AllowedIdentity, Store},
+};
 
 /// A fresh store in its own temporary directory and a clock set to
 /// [`test_time`]. Every test creates its own, so tests share no state.
@@ -44,6 +48,29 @@ impl TestEnv {
     /// The data directory of the store.
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Stores a fresh self-signed root as enrollment root and returns its id.
+    pub fn enrollment_root_id(&self) -> i64 {
+        let (certificate, _) = self_signed_root();
+        self.store
+            .add_enrollment_root("Test Enrollment Root", &certificate)
+            .expect("failed adding enrollment root")
+    }
+
+    /// Stores `identity` as allowed under a fresh enrollment root.
+    pub fn allowed_identity(&self, identity: &str) -> AllowedIdentity {
+        let root_id = self.enrollment_root_id();
+        let identity = AllowedIdentity {
+            enrollment_root_id: root_id,
+            identity: identity.to_string(),
+        };
+
+        self.store
+            .add_allowed_identity(&identity.identity, root_id)
+            .expect("failed adding allowed identity");
+
+        identity
     }
 }
 
