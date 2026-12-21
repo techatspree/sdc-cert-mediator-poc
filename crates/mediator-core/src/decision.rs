@@ -194,7 +194,7 @@ pub fn trust_enrollment_root(
 
 /// Allows `identity` to enroll, bound to the enrollment root
 /// `enrollment_root_id` (R9, E13), and records the decision in the audit
-/// trail.
+/// trail. A known but not approved identity is approved again.
 ///
 /// A rejection is recorded as well and still returned as an error, so the
 /// caller learns why the identity was not added.
@@ -202,7 +202,7 @@ pub fn trust_enrollment_root(
 /// # Errors
 ///
 /// Returns [`DecisionError::Store`] with [`StoreError::AlreadyExists`] if the
-/// identity is already allowed, with [`StoreError::NotFound`] if the
+/// identity is already approved, with [`StoreError::NotFound`] if the
 /// enrollment root does not exist, and with another variant if storing or
 /// logging fails.
 pub fn allow_identity(
@@ -212,7 +212,7 @@ pub fn allow_identity(
     clock: &dyn Clock,
     actor: Actor,
 ) -> Result<(), DecisionError> {
-    match store.add_allowed_identity(identity, enrollment_root_id) {
+    match store.allow_identity(identity, enrollment_root_id) {
         Ok(()) => {
             audit(
                 store,
@@ -242,10 +242,11 @@ pub fn allow_identity(
 }
 
 /// Removes `identity` from the allowed identities (R9) and records the
-/// decision in the audit trail.
+/// decision in the audit trail. The identity stays known as not approved,
+/// so later enrollment requests are rejected without a pending state.
 ///
-/// Returns `false` if the identity was not allowed. Nothing was decided
-/// then, so nothing is recorded.
+/// Returns `false` if the identity was unknown or already not approved.
+/// Nothing was decided then, so nothing is recorded.
 ///
 /// # Errors
 ///
@@ -552,6 +553,59 @@ mod tests {
     }
 
     #[test]
+    fn removing_removed_identity_is_not_audited() {
+        let env = TestEnv::new();
+        let identity = env.allowed_identity("device-01");
+        env.store
+            .remove_allowed_identity(&identity.identity)
+            .expect("failed removing identity");
+
+        let identity_removed =
+            remove_identity(&env.store, &identity.identity, &env.clock, administrator())
+                .expect("failed removing identity");
+
+        assert!(!identity_removed);
+        assert!(
+            env.store
+                .read_audit_log()
+                .expect("failed reading audit log")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn allowing_removed_identity_again_is_audited() {
+        let env = TestEnv::new();
+        let identity = env.allowed_identity("device-01");
+        env.store
+            .remove_allowed_identity(&identity.identity)
+            .expect("failed removing identity");
+
+        allow_identity(
+            &env.store,
+            &identity.identity,
+            identity.enrollment_root_id,
+            &env.clock,
+            administrator(),
+        )
+        .expect("failed allowing identity again");
+
+        assert_eq!(
+            env.store
+                .read_audit_log()
+                .expect("failed reading audit log"),
+            vec![AuditRecord {
+                actor: administrator(),
+                at: OffsetDateTime::from(env.clock.now()),
+                event: AuditEvent::IdentityAllowed {
+                    identity: identity.identity,
+                    enrollment_root_id: identity.enrollment_root_id,
+                },
+            }]
+        );
+    }
+
+    #[test]
     fn rejected_identity_is_audited() {
         let env = TestEnv::new();
 
@@ -576,7 +630,7 @@ mod tests {
             env.store
                 .read_audit_log()
                 .expect("failed reading audit log"),
-            vec![ audit_record ]
+            vec![audit_record]
         );
     }
 }

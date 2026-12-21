@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use crate::{
     audit::Actor,
     decision::MediatorRootConfig,
-    store::{AllowedIdentity, Store},
+    store::{KnownIdentity, Store},
 };
 
 /// A fresh store in its own temporary directory and a clock set to
@@ -58,16 +58,17 @@ impl TestEnv {
             .expect("failed adding enrollment root")
     }
 
-    /// Stores `identity` as allowed under a fresh enrollment root.
-    pub fn allowed_identity(&self, identity: &str) -> AllowedIdentity {
+    /// Stores `identity` as approved under a fresh enrollment root.
+    pub fn allowed_identity(&self, identity: &str) -> KnownIdentity {
         let root_id = self.enrollment_root_id();
-        let identity = AllowedIdentity {
+        let identity = KnownIdentity {
             enrollment_root_id: root_id,
             identity: identity.to_string(),
+            approved: true,
         };
 
         self.store
-            .add_allowed_identity(&identity.identity, root_id)
+            .allow_identity(&identity.identity, root_id)
             .expect("failed adding allowed identity");
 
         identity

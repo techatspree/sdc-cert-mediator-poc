@@ -106,13 +106,20 @@ pub struct EnrollmentRoot {
     pub certificate: CertificateDer<'static>,
 }
 
-/// An identity that may enroll (R8, R9), bound to one enrollment root (E13).
+/// An identity on the list of known identities, bound to one enrollment
+/// root (E13).
+///
+/// The approved entries form the list of allowed identities (R8, R9). An
+/// identity removed from it stays known as not approved, so the mediator
+/// rejects it without a pending state (UC3-A2).
 #[derive(Debug, PartialEq, Clone)]
-pub struct AllowedIdentity {
+pub struct KnownIdentity {
     /// The identity, i.e. the common name of the participant.
     pub identity: String,
     /// The enrollment root the identity's chain must end at.
     pub enrollment_root_id: i64,
+    /// Whether the identity is allowed to enroll.
+    pub approved: bool,
 }
 
 /// Access to the persisted state in one data directory.
@@ -150,9 +157,11 @@ impl Store {
                 label       TEXT NOT NULL,
                 certificate BLOB NOT NULL UNIQUE
             );
-            CREATE TABLE IF NOT EXISTS allowed_identity (
+            CREATE TABLE IF NOT EXISTS known_identity (
                 identity           TEXT PRIMARY KEY,
-                enrollment_root_id INTEGER NOT NULL REFERENCES enrollment_root(id)
+                enrollment_root_id INTEGER NOT NULL REFERENCES enrollment_root(id),
+                -- boolean: whether the identity is approved
+                approved           INTEGER NOT NULL
             );
             ",
         )?;
@@ -284,68 +293,31 @@ impl Store {
         Ok(roots)
     }
 
-    /// Adds `identity` to the allowed identities, bound to the enrollment
-    /// root `enrollment_root_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::AlreadyExists`] if the identity is already
-    /// allowed, [`StoreError::NotFound`] if no enrollment root with that id
-    /// exists, and [`StoreError::Sqlite`] if writing fails.
-    pub fn add_allowed_identity(
-        &self,
-        identity: &str,
-        enrollment_root_id: i64,
-    ) -> Result<(), StoreError> {
-        match self.conn.execute(
-            "INSERT INTO allowed_identity (identity, enrollment_root_id) VALUES (?1, ?2)",
-            rusqlite::params![identity, enrollment_root_id],
-        ) {
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
-            {
-                Err(StoreError::AlreadyExists(format!(
-                    "allowed identity already stored (identity: {identity})"
-                )))
-            }
-
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
-            {
-                Err(StoreError::NotFound(format!(
-                    "enrollment root id not found (id: {enrollment_root_id})"
-                )))
-            }
-
-            Err(e) => Err(e.into()),
-            Ok(_) => Ok(()),
-        }
-    }
-
-    /// Removes `identity` from the allowed identities. Returns `true` if it
-    /// was allowed before, `false` if there was nothing to remove.
+    /// Removes `identity` from the allowed identities. It stays known as not
+    /// approved. Returns `true` if it was approved before, `false` if
+    /// it was unknown or already not approved.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] if writing fails.
     pub fn remove_allowed_identity(&self, identity: &str) -> Result<bool, StoreError> {
         let removed = self.conn.execute(
-            "DELETE FROM allowed_identity WHERE identity = ?1",
+            "UPDATE known_identity SET approved = 0 WHERE identity = ?1 AND approved = 1",
             [identity],
         )?;
         Ok(removed > 0)
     }
 
-    /// Returns the allowed identity `identity`, or `None` if it is not
-    /// allowed.
+    /// Returns the known identity `identity`, approved or not, or `None` if
+    /// it is unknown.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] if reading fails.
-    pub fn allowed_identity(&self, identity: &str) -> Result<Option<AllowedIdentity>, StoreError> {
+    pub fn known_identity(&self, identity: &str) -> Result<Option<KnownIdentity>, StoreError> {
         self.conn
             .query_row(
-                "SELECT identity, enrollment_root_id FROM allowed_identity WHERE identity = ?1",
+                "SELECT identity, enrollment_root_id, approved FROM known_identity WHERE identity = ?1",
                 [identity],
                 identity_from_row,
             )
@@ -353,19 +325,62 @@ impl Store {
             .map_err(StoreError::Sqlite)
     }
 
-    /// Returns all allowed identities, sorted by identity (R8).
+    /// Returns all approved identities, sorted by identity (R8).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] if reading fails.
-    pub fn list_allowed_identities(&self) -> Result<Vec<AllowedIdentity>, StoreError> {
+    pub fn list_allowed_identities(&self) -> Result<Vec<KnownIdentity>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT identity, enrollment_root_id FROM allowed_identity ORDER BY identity",
+            "SELECT identity, enrollment_root_id, approved FROM known_identity WHERE approved = 1 ORDER BY identity",
         )?;
         let identities = stmt
             .query_map([], identity_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(identities)
+    }
+
+    /// Allows `identity` to enroll, bound to the enrollment root
+    /// `enrollment_root_id`. A new identity is added, a known but not
+    /// approved one is approved again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] if the identity is already
+    /// approved, [`StoreError::NotFound`] if no enrollment root with that id
+    /// exists, and [`StoreError::Sqlite`] if writing fails.
+    pub fn allow_identity(
+        &self,
+        identity: &str,
+        enrollment_root_id: i64,
+    ) -> Result<(), StoreError> {
+        // Upsert: insert a new identity, or approve a known one again. The
+        // WHERE clause skips the update if the identity is already approved,
+        // so no row changes and `execute` returns 0.
+        let changed = self.conn.execute(
+            "INSERT INTO known_identity (identity, enrollment_root_id, approved)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(identity) DO UPDATE
+                 SET approved = 1,
+                     enrollment_root_id = excluded.enrollment_root_id
+                 WHERE approved = 0",
+            rusqlite::params![identity, enrollment_root_id],
+        );
+
+        match changed {
+            Ok(0) => Err(StoreError::AlreadyExists(format!(
+                "identity already approved (identity: {identity})"
+            ))),
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+            {
+                Err(StoreError::NotFound(format!(
+                    "enrollment root id not found (id: {enrollment_root_id})"
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Appends `record` as one JSON line to the audit log file.
@@ -407,12 +422,13 @@ impl Store {
     }
 }
 
-/// Maps a row of `SELECT identity, enrollment_root_id` to an
-/// [`AllowedIdentity`].
-fn identity_from_row(row: &Row) -> rusqlite::Result<AllowedIdentity> {
-    Ok(AllowedIdentity {
+/// Maps a row of `SELECT identity, enrollment_root_id, approved` to a
+/// [`KnownIdentity`].
+fn identity_from_row(row: &Row) -> rusqlite::Result<KnownIdentity> {
+    Ok(KnownIdentity {
         identity: row.get(0)?,
         enrollment_root_id: row.get(1)?,
+        approved: row.get(2)?,
     })
 }
 
@@ -424,6 +440,7 @@ mod tests {
     use super::*;
     use crate::{
         audit::{Actor, AuditEvent},
+        store::KnownIdentity,
         test_support::{TestEnv, administrator, self_signed_root},
     };
 
@@ -593,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn allowed_identity_roundtrips() {
+    fn known_identity_roundtrips() {
         let env = TestEnv::new();
 
         let identity_2 = env.allowed_identity("device-02");
@@ -601,13 +618,13 @@ mod tests {
 
         assert_eq!(
             env.store
-                .allowed_identity(&identity_1.identity)
+                .known_identity(&identity_1.identity)
                 .expect("failed reading allowed identity"),
             Some(identity_1.clone())
         );
         assert_eq!(
             env.store
-                .allowed_identity(&identity_2.identity)
+                .known_identity(&identity_2.identity)
                 .expect("failed reading allowed identity"),
             Some(identity_2.clone())
         );
@@ -627,7 +644,7 @@ mod tests {
 
         assert!(matches!(
             env.store
-                .add_allowed_identity(&identity.identity, identity.enrollment_root_id),
+                .allow_identity(&identity.identity, identity.enrollment_root_id),
             Err(StoreError::AlreadyExists(_))
         ));
     }
@@ -636,26 +653,73 @@ mod tests {
     fn identity_needs_existing_root() {
         let env = TestEnv::new();
         assert!(matches!(
-            env.store.add_allowed_identity("device-01", 42),
+            env.store.allow_identity("device-01", 42),
             Err(StoreError::NotFound(_))
         ));
     }
 
     #[test]
-    fn removed_identity_is_gone() {
+    fn unknown_identity_is_not_known() {
         let env = TestEnv::new();
+        assert_eq!(
+            env.store
+                .known_identity("device-01")
+                .expect("failed reading known identity"),
+            None
+        );
+    }
 
+    #[test]
+    fn removed_identity_stays_known() {
+        let env = TestEnv::new();
         let identity = env.allowed_identity("device-01");
 
-        env.store
+        let removed = env
+            .store
             .remove_allowed_identity(&identity.identity)
             .expect("failed removing identity");
 
+        assert!(removed);
         assert!(
             env.store
                 .list_allowed_identities()
                 .expect("failed fetching list of allowed identities")
                 .is_empty()
+        );
+        assert_eq!(
+            env.store
+                .known_identity(&identity.identity)
+                .expect("failed reading known identity"),
+            Some(KnownIdentity {
+                approved: false,
+                ..identity
+            })
+        );
+    }
+
+    #[test]
+    fn removed_identity_can_be_allowed_again() {
+        let env = TestEnv::new();
+        let identity = env.allowed_identity("device-01");
+        env.store
+            .remove_allowed_identity(&identity.identity)
+            .expect("failed removing identity");
+
+        env.store
+            .allow_identity(&identity.identity, identity.enrollment_root_id)
+            .expect("failed allowing identity again");
+
+        assert_eq!(
+            env.store
+                .known_identity(&identity.identity)
+                .expect("failed reading known identity"),
+            Some(identity.clone())
+        );
+        assert_eq!(
+            env.store
+                .list_allowed_identities()
+                .expect("failed fetching list of allowed identities"),
+            vec![identity]
         );
     }
 }
