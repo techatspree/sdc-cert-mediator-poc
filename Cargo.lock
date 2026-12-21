@@ -422,6 +422,8 @@ version = "0.1.0"
 dependencies = [
  "rcgen",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "time",
  "x509-parser",
 ]

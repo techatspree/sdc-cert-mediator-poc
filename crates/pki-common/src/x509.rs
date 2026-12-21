@@ -543,7 +543,7 @@ mod tests {
     fn standard_ekus_are_reported() {
         // clientAuth is a standard purpose that x509-parser's
         // `ExtendedKeyUsage` would only expose as a boolean.
-        let client_auth = Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2]).expect("valid OID");
+        let client_auth = Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2]).expect("failed creating OID");
         let (certificate, _) = issue_test_certificate_with_ekus(std::slice::from_ref(&client_auth));
 
         assert_eq!(
