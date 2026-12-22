@@ -100,8 +100,7 @@ impl TestCa {
     /// serial number.
     ///
     /// The certificate carries no CRL distribution point, because the mediator
-    /// never fetches vendor CRLs. Pass an empty `extended_key_usages` slice to
-    /// get a certificate without the enrollment OID (UC3-A3).
+    /// never fetches vendor CRLs.
     ///
     /// # Panics
     ///

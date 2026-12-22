@@ -2,16 +2,17 @@
 
 use std::{path::Path, time::Duration};
 
-use fixtures::{TestCa, test_time};
+use fixtures::{TestCa, enrollment_oid, test_time};
 use pki_common::{
-    KeyAlgorithm, KeyPair, ManualClock, RootCaSpec, create_root_ca, generate_key_pair,
+    KeyAlgorithm, KeyPair, ManualClock, Oid, RootCaSpec, create_root_ca, generate_key_pair,
 };
 use rustls_pki_types::CertificateDer;
 use tempfile::TempDir;
 
 use crate::{
     audit::Actor,
-    decision::MediatorRootConfig,
+    decision::{self, MediatorRootConfig},
+    enrollment::EnrollmentConfig,
     store::{KnownIdentity, Store},
 };
 
@@ -73,6 +74,19 @@ impl TestEnv {
 
         identity
     }
+
+    /// Trusts the root of `ca` as enrollment root, as an administrator would, and
+    /// returns its id. This also writes an audit record.
+    pub fn trust(&self, ca: &TestCa) -> i64 {
+        decision::trust_enrollment_root(
+            &self.store,
+            "Test Manufacturer",
+            ca.certificate(),
+            &self.clock,
+            administrator(),
+        )
+        .expect("failed trusting enrollment root certificate")
+    }
 }
 
 /// The administrator used as actor in the tests.
@@ -114,4 +128,20 @@ pub(crate) fn self_signed_root() -> (CertificateDer<'static>, KeyPair) {
 /// Bytes that are no X.509 certificate.
 pub(crate) fn garbage_certificate() -> CertificateDer<'static> {
     CertificateDer::from(vec![1, 2, 3])
+}
+
+/// Extended key usage the mediator knows and may grant (R29). Test value only.
+pub(crate) fn known_eku() -> Oid {
+    Oid::new(vec![2, 25, 2000]).expect("known EKU constant should be valid")
+}
+
+/// Settings for enrollment. [`known_eku`] is the only extended key usage the
+/// mediator grants.
+pub(crate) fn enrollment_config() -> EnrollmentConfig {
+    EnrollmentConfig {
+        enrollment_oid: enrollment_oid(),
+        known_extended_key_usages: vec![known_eku()],
+        certificate_validity: Duration::from_hours(1),
+        crl_distribution_point_uris: vec!["http://mediator.test/crl".to_string()],
+    }
 }

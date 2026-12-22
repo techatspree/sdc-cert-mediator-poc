@@ -407,3 +407,262 @@ fn granted_extended_key_usages(requested: &[Oid], known: &[Oid]) -> Vec<Oid> {
     }
     granted
 }
+
+#[cfg(test)]
+mod tests {
+
+    use fixtures::{Credential, TestCa, enrollment_oid, test_time};
+    use pki_common::{CsrSpec, create_csr};
+
+    use crate::{
+        decision::{
+            create_or_approve_identity, enroll, load_or_create_mediator_root,
+            withdraw_identity_approval,
+        },
+        test_support::{
+            TestEnv, administrator, enrollment_config, garbage_certificate, known_eku,
+            manufacturer_ca, mediator_root_config,
+        },
+    };
+
+    use super::*;
+
+    const DEVICE_NAME: &str = "device-01";
+
+    fn setup() -> (TestEnv, MediatorRoot, TestCa) {
+        let env = TestEnv::new();
+        let mediator_root =
+            load_or_create_mediator_root(&env.store, &env.clock, &mediator_root_config())
+                .expect("failed creating mediator root");
+
+        let test_ca = manufacturer_ca();
+
+        let root_id = env.trust(&test_ca);
+        create_or_approve_identity(
+            &env.store,
+            DEVICE_NAME,
+            root_id,
+            &env.clock,
+            administrator(),
+        )
+        .expect("failed creating identity");
+
+        (env, mediator_root, test_ca)
+    }
+
+    fn enroll_with(
+        env: &TestEnv,
+        mediator_root: &MediatorRoot,
+        csr_common_name: &str,
+        csr_extended_key_usages: &[Oid],
+        enrollment_credential: Credential,
+    ) -> EnrollmentOutcome {
+        let csr_spec = CsrSpec {
+            common_name: csr_common_name,
+            extended_key_usages: csr_extended_key_usages,
+        };
+
+        let csr =
+            create_csr(&csr_spec, &enrollment_credential.key_pair).expect("failed creating csr");
+
+        enroll(
+            &env.store,
+            &env.clock,
+            mediator_root,
+            &enrollment_config(),
+            &[enrollment_credential.certificate],
+            &csr,
+        )
+        .expect("failed to enroll")
+    }
+
+    fn enrollment_credential(test_ca: &TestCa, common_name: &str) -> Credential {
+        test_ca.issue(
+            common_name,
+            &[enrollment_oid()],
+            test_time(),
+            Duration::from_hours(1),
+        )
+    }
+
+    #[test]
+    fn approved_identity_gets_certificate() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        let EnrollmentOutcome::Issued(certificate) = &result else {
+            panic!("unexpected outcome: {result:?}");
+        };
+        let certificate = parse_certificate(certificate).expect("failed parsing certificate");
+        assert_eq!(certificate.common_name, DEVICE_NAME);
+        assert_eq!(certificate.extended_key_usages, vec![known_eku()]);
+    }
+
+    #[test]
+    fn unknown_identity_is_pending() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = enrollment_credential(&test_ca, "device-02");
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            "device-02",
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(result, EnrollmentOutcome::Pending),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn withdrawn_identity_is_rejected() {
+        let (env, mediator_root, test_ca) = setup();
+
+        withdraw_identity_approval(&env.store, DEVICE_NAME, &env.clock, administrator())
+            .expect("failed withdrawing approval");
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::IdentityNotApproved)
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn untrusted_manufacturer_is_rejected() {
+        let (env, mediator_root, _) = setup();
+
+        let test_ca = TestCa::new(
+            "Untrusted Manufacturer",
+            test_time(),
+            Duration::from_hours(1),
+        );
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::InvalidChain(
+                    webpki::Error::UnknownIssuer,
+                ))
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn expired_enrollment_certificate_is_rejected() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = test_ca.issue(
+            DEVICE_NAME,
+            &[enrollment_oid()],
+            test_time() - Duration::from_hours(2),
+            Duration::from_hours(1),
+        );
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::InvalidChain(
+                    webpki::Error::CertExpired { .. },
+                ))
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn certificate_without_enrollment_oid_is_rejected() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential =
+            test_ca.issue(DEVICE_NAME, &[], test_time(), Duration::from_hours(1));
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::MissingEnrollmentOid)
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn garbage_certificate_is_rejected() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let garbage_credential = Credential {
+            certificate: garbage_certificate(),
+            ..enrollment_credential(&test_ca, DEVICE_NAME)
+        };
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            garbage_credential,
+        );
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::InvalidCertificate(
+                    CertificateError::Malformed,
+                ))
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+}
