@@ -1,14 +1,14 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pki_common::{
-    CertificateError, Clock, CsrError, EndEntitySpec, Oid, issue_certificate, parse_certificate,
-    parse_csr,
+    CertificateError, Clock, CsrError, EndEntitySpec, Oid, ParsedCertificate, ParsedCsr,
+    issue_certificate, parse_certificate, parse_csr,
 };
-use rustls_pki_types::{CertificateDer, CertificateSigningRequestDer, UnixTime};
+use rustls_pki_types::{CertificateDer, CertificateSigningRequestDer, TrustAnchor, UnixTime};
 
 use crate::{
     decision::{DecisionError, MediatorRoot},
-    store::{KnownIdentity, Store},
+    store::Store,
 };
 
 pub struct EnrollmentConfig {
@@ -82,6 +82,13 @@ pub(crate) enum EnrollmentDecisionResult {
     Rejected(EnrollmentRejectionReason),
 }
 
+struct AuthenticatedClient {
+    common_name: String,
+    extended_key_usages: Vec<Oid>,
+    /// Ids of the enrollment roots the verified chain ends at (E13).
+    enrollment_root_ids: Vec<i64>,
+}
+
 struct AnyEku;
 
 impl webpki::ExtendedKeyUsageValidator for AnyEku {
@@ -98,120 +105,141 @@ pub(crate) fn decide_enrollment(
     client_chain: &[CertificateDer],
     csr_der: &CertificateSigningRequestDer,
 ) -> Result<EnrollmentDecision, DecisionError> {
-    let Some((end_entity_der, intermediates)) = client_chain.split_first() else {
-        return Ok(EnrollmentDecision::rejected(
-            None,
-            false,
-            EnrollmentRejectionReason::EmptyChain,
-        ));
+    let now = clock.now();
+
+    let client_certificate = match parse_client_certificate(client_chain) {
+        Ok(certificate) => certificate,
+        Err(reason) => return Ok(EnrollmentDecision::rejected(None, false, reason)),
     };
 
-    let end_entity = match parse_certificate(end_entity_der) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            return Ok(EnrollmentDecision::rejected(
-                None,
-                false,
-                EnrollmentRejectionReason::InvalidCertificate(e),
-            ));
-        }
+    let anchors_with_ids = load_trust_anchors(store)?;
+
+    let enrollment_root_ids =
+        match verify_client_chain(client_chain, &anchors_with_ids, unix_time(now)?) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                return Ok(EnrollmentDecision::rejected(
+                    Some(client_certificate.common_name),
+                    false,
+                    reason,
+                ));
+            }
+        };
+
+    let client = AuthenticatedClient {
+        common_name: client_certificate.common_name,
+        enrollment_root_ids,
+        extended_key_usages: client_certificate.extended_key_usages,
     };
 
+    let result = decide_authenticated(
+        store,
+        now,
+        mediator_root,
+        enrollment_config,
+        &client,
+        csr_der,
+    )?;
+
+    Ok(EnrollmentDecision {
+        common_name: Some(client.common_name),
+        authenticated: true,
+        result,
+    })
+}
+
+fn parse_client_certificate(
+    client_chain: &[CertificateDer],
+) -> Result<ParsedCertificate, EnrollmentRejectionReason> {
+    let Some((end_entity_der, _)) = client_chain.split_first() else {
+        return Err(EnrollmentRejectionReason::EmptyChain);
+    };
+
+    parse_certificate(end_entity_der).map_err(|e| EnrollmentRejectionReason::InvalidCertificate(e))
+}
+
+fn load_trust_anchors(store: &Store) -> Result<Vec<(i64, TrustAnchor<'static>)>, DecisionError> {
     let roots = store.list_enrollment_roots()?;
-    let id_anchor_tuple = roots
+    roots
         .iter()
         .map(|root| {
             webpki::anchor_from_trusted_cert(&root.certificate)
                 .map(|anchor| (root.id, anchor.to_owned()))
         })
         .collect::<Result<Vec<_>, _>>()
-        .map_err(DecisionError::InvalidCertificate)?;
+        .map_err(DecisionError::InvalidCertificate)
+}
 
-    let cert = match webpki::EndEntityCert::try_from(end_entity_der) {
-        Ok(cert) => cert,
-        Err(e) => {
-            return Ok(EnrollmentDecision::rejected(
-                Some(end_entity.common_name.clone()),
-                false,
-                EnrollmentRejectionReason::InvalidChain(e),
-            ));
-        }
+fn unix_time(now: SystemTime) -> Result<UnixTime, DecisionError> {
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(time) => Ok(UnixTime::since_unix_epoch(time)),
+        Err(e) => Err(DecisionError::ClockBeforeEpoch(e)),
+    }
+}
+
+fn verify_client_chain(
+    client_chain: &[CertificateDer],
+    anchors: &[(i64, TrustAnchor<'static>)],
+    time: UnixTime,
+) -> Result<Vec<i64>, EnrollmentRejectionReason> {
+    let Some((end_entity_der, intermediates)) = client_chain.split_first() else {
+        return Err(EnrollmentRejectionReason::EmptyChain);
     };
+    let trust_anchors: Vec<_> = anchors.iter().map(|(_, anchor)| anchor.clone()).collect();
 
-    let trust_anchors: Vec<_> = id_anchor_tuple
+    let cert = webpki::EndEntityCert::try_from(end_entity_der)
+        .map_err(EnrollmentRejectionReason::InvalidChain)?;
+
+    let path = cert
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &trust_anchors,
+            intermediates,
+            time,
+            &AnyEku,
+            None, // no revocation check of the enrollment chain (OP11, AC6)
+            None,
+        )
+        .map_err(EnrollmentRejectionReason::InvalidChain)?;
+
+    Ok(anchors
         .iter()
-        .map(|(_, anchor)| anchor.clone())
-        .collect();
+        .filter(|(_, anchor)| anchor == path.anchor())
+        .map(|(id, _)| *id)
+        .collect())
+}
 
-    let now = clock.now();
-    let verification_time = UnixTime::since_unix_epoch(
-        now.duration_since(UNIX_EPOCH)
-            .map_err(DecisionError::ClockBeforeEpoch)?,
-    );
-
-    let path = match cert.verify_for_usage(
-        webpki::ALL_VERIFICATION_ALGS,
-        &trust_anchors,
-        intermediates,
-        verification_time,
-        &AnyEku,
-        None, // no revocation check of the enrollment chain (OP11, AC6)
-        None,
-    ) {
-        Ok(path) => path,
-        Err(e) => {
-            return Ok(EnrollmentDecision::rejected(
-                Some(end_entity.common_name.clone()),
-                false,
-                EnrollmentRejectionReason::InvalidChain(e),
-            ));
-        }
-    };
-
-    if !end_entity
+fn decide_authenticated(
+    store: &Store,
+    now: SystemTime,
+    mediator_root: &MediatorRoot,
+    enrollment_config: &EnrollmentConfig,
+    client: &AuthenticatedClient,
+    csr_der: &CertificateSigningRequestDer,
+) -> Result<EnrollmentDecisionResult, DecisionError> {
+    if !client
         .extended_key_usages
         .contains(&enrollment_config.enrollment_oid)
     {
-        return Ok(EnrollmentDecision::rejected(
-            Some(end_entity.common_name),
-            true,
+        return Ok(EnrollmentDecisionResult::Rejected(
             EnrollmentRejectionReason::MissingEnrollmentOid,
         ));
     }
 
-    let (identity, authenticated) = match store.find_identity(&end_entity.common_name) {
-        Ok(Some(KnownIdentity {
-            approved: false,
-            identity,
-            enrollment_root_id: _,
-        })) => {
-            return Ok(EnrollmentDecision {
-                common_name: Some(identity),
-                authenticated: true,
-                result: EnrollmentDecisionResult::Rejected(
-                    EnrollmentRejectionReason::IdentityNotApproved,
-                ),
-            });
-        }
-        Ok(None) => {
-            return Ok(EnrollmentDecision {
-                authenticated: true,
-                common_name: Some(end_entity.common_name),
-                result: EnrollmentDecisionResult::Pending,
-            });
-        }
-        Ok(Some(known_identity)) => (known_identity, true),
-        Err(e) => return Err(DecisionError::Store(e)),
+    let Some(identity) = store.find_identity(&client.common_name)? else {
+        return Ok(EnrollmentDecisionResult::Pending);
     };
+    if !identity.approved {
+        return Ok(EnrollmentDecisionResult::Rejected(
+            EnrollmentRejectionReason::IdentityNotApproved,
+        ));
+    }
 
-    let bound_to_path_root = id_anchor_tuple
-        .iter()
-        .any(|(id, anchor)| *id == identity.enrollment_root_id && anchor == path.anchor());
-
-    if !bound_to_path_root {
-        return Ok(EnrollmentDecision::rejected(
-            Some(identity.identity),
-            authenticated,
+    if !client
+        .enrollment_root_ids
+        .contains(&identity.enrollment_root_id)
+    {
+        return Ok(EnrollmentDecisionResult::Rejected(
             EnrollmentRejectionReason::WrongEnrollmentRoot,
         ));
     }
@@ -219,28 +247,32 @@ pub(crate) fn decide_enrollment(
     let csr = match parse_csr(csr_der) {
         Ok(csr) => csr,
         Err(e) => {
-            return Ok(EnrollmentDecision::rejected(
-                Some(identity.identity),
-                authenticated,
+            return Ok(EnrollmentDecisionResult::Rejected(
                 EnrollmentRejectionReason::InvalidCsr(e),
             ));
         }
     };
 
     if csr.common_name != identity.identity {
-        return Ok(EnrollmentDecision::rejected(
-            Some(identity.identity),
-            authenticated,
+        return Ok(EnrollmentDecisionResult::Rejected(
             EnrollmentRejectionReason::IdentityMismatch,
         ));
     }
 
-    let mut granted: Vec<Oid> = Vec::new();
-    for eku in &csr.requested_extended_key_usages {
-        if enrollment_config.known_extended_key_usages.contains(eku) && !granted.contains(eku) {
-            granted.push(eku.clone());
-        }
-    }
+    issue(store, now, mediator_root, enrollment_config, csr)
+}
+
+fn issue(
+    store: &Store,
+    now: SystemTime,
+    mediator_root: &MediatorRoot,
+    enrollment_config: &EnrollmentConfig,
+    csr: ParsedCsr,
+) -> Result<EnrollmentDecisionResult, DecisionError> {
+    let granted_ekus = granted_extended_key_usages(
+        &csr.requested_extended_key_usages,
+        &enrollment_config.known_extended_key_usages,
+    );
 
     let crl_uris: Vec<&str> = enrollment_config
         .crl_distribution_point_uris
@@ -249,10 +281,10 @@ pub(crate) fn decide_enrollment(
         .collect();
 
     let spec = EndEntitySpec {
-        common_name: &identity.identity,
-        extended_key_usages: &granted,
+        common_name: &csr.common_name,
+        extended_key_usages: &granted_ekus,
         serial_number: store.next_serial()?,
-        not_before: SystemTime::from(now),
+        not_before: now,
         validity: enrollment_config.certificate_validity,
         crl_distribution_point_uris: &crl_uris,
     };
@@ -264,15 +296,21 @@ pub(crate) fn decide_enrollment(
         &mediator_root.key_pair,
     )?;
 
-    store.save_issued_certificate(spec.serial_number, &identity.identity, &issued_certificate)?;
+    store.save_issued_certificate(spec.serial_number, &csr.common_name, &issued_certificate)?;
 
-    Ok(EnrollmentDecision {
-        common_name: Some(identity.identity.clone()),
-        authenticated,
-        result: EnrollmentDecisionResult::Issued {
-            certificate: issued_certificate,
-            serial: spec.serial_number,
-            requested_extended_key_usages: csr.requested_extended_key_usages,
-        },
+    Ok(EnrollmentDecisionResult::Issued {
+        certificate: issued_certificate,
+        serial: spec.serial_number,
+        requested_extended_key_usages: csr.requested_extended_key_usages,
     })
+}
+
+fn granted_extended_key_usages(requested: &[Oid], known: &[Oid]) -> Vec<Oid> {
+    let mut granted: Vec<Oid> = Vec::new();
+    for eku in requested {
+        if known.contains(eku) && !granted.contains(eku) {
+            granted.push(eku.clone());
+        }
+    }
+    granted
 }
