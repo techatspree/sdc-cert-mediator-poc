@@ -1,5 +1,6 @@
 //! Core of the mediator: decisions on trust, enrollment and revocation
-//! (`decision`), their persistence (`store`) and the audit trail (`audit`).
+//! (`decision`, with the enrollment logic in `enrollment`), their persistence
+//! (`store`) and the audit trail (`audit`).
 
 pub mod audit;
 pub mod decision;

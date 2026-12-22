@@ -388,6 +388,13 @@ impl Store {
         }
     }
 
+    /// Returns the serial number for the next certificate: one more than the
+    /// highest stored, starting at 1. The number is not reserved, it is only
+    /// taken once [`Store::save_issued_certificate`] stored the certificate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if the database cannot be read.
     pub fn next_serial(&self) -> Result<u64, StoreError> {
         // No race between this read and `save_issued_certificate`: `Store`
         // holds a single connection and is not `Sync`, so the server (M3) has
@@ -402,6 +409,12 @@ impl Store {
             .map_err(StoreError::Sqlite)
     }
 
+    /// Stores a certificate issued to `identity` under its serial number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] if the serial number is already
+    /// taken and [`StoreError::Sqlite`] if the database cannot be written.
     pub fn save_issued_certificate(
         &self,
         serial: u64,

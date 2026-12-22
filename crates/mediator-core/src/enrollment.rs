@@ -1,3 +1,24 @@
+//! Enrollment decision: authenticates the client chain, matches the identity
+//! and issues the SDC certificate.
+//!
+//! A request passes these steps in order. The first one that fails decides the
+//! outcome:
+//!
+//! 1. Parse the client certificate.
+//! 2. Verify the client chain against the trusted enrollment roots (R19). From
+//!    here on the client is authenticated.
+//! 3. Check that the client certificate carries the enrollment OID (R19).
+//! 4. Look up the identity: pending if no administrator has added it (R23),
+//!    rejected if it is not approved (R20).
+//! 5. Check that the chain ends at the enrollment root the identity is bound to
+//!    (E13).
+//! 6. Parse the CSR and check that its common name is the authenticated one
+//!    (R21).
+//! 7. Drop the requested extended key usages the mediator does not know (R29).
+//! 8. Issue the certificate and store it under the next serial number.
+//!
+//! The functions below refer to these steps by number.
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pki_common::{
@@ -11,30 +32,56 @@ use crate::{
     store::Store,
 };
 
+/// Settings for enrollment.
 pub struct EnrollmentConfig {
+    /// Extended key usage that marks an enrollment certificate (R19).
     pub enrollment_oid: Oid,
-    pub known_extended_key_usages: Vec<Oid>, // R29
+    /// Extended key usages the mediator may grant. Others are dropped from the
+    /// issued certificate (R29).
+    pub known_extended_key_usages: Vec<Oid>,
+    /// Validity of issued certificates, starting at the time of issuance.
     pub certificate_validity: Duration,
-    pub crl_distribution_point_uris: Vec<String>, // N4
+    /// Where participants fetch the mediator's CRL, written into every issued
+    /// certificate (N4).
+    pub crl_distribution_point_uris: Vec<String>,
 }
 
+/// Outcome of an enrollment request, as returned to the caller.
 #[derive(Debug)]
 pub enum EnrollmentOutcome {
+    /// The certificate was issued and stored.
     Issued(CertificateDer<'static>),
-    Pending, // R23, UC3-A1
+    /// The client is authenticated, but no administrator has added its identity
+    /// yet. It has to be approved first (R23, UC3-A1).
+    Pending,
+    /// The request was rejected.
     Rejected(EnrollmentRejectionReason),
 }
 
+/// Why an enrollment request was rejected. The first three reasons occur
+/// before the client is authenticated, the others afterwards.
 #[derive(Debug)]
 pub enum EnrollmentRejectionReason {
+    /// The client presented no certificate.
     EmptyChain,
-    InvalidCertificate(CertificateError), // before authentication
-    InvalidChain(webpki::Error),          // R19, UC3-A3, before authentication
-    MissingEnrollmentOid,                 // R19, UC3-A3
-    IdentityNotApproved,                  // R20, UC3-A2 (OP4)
-    WrongEnrollmentRoot,                  // E13
+    /// The client certificate cannot be parsed.
+    InvalidCertificate(CertificateError),
+    /// The client chain does not verify against any trusted enrollment root,
+    /// or a certificate in it is not valid at the time (R19, UC3-A3).
+    InvalidChain(webpki::Error),
+    /// The client certificate is no enrollment certificate: it lacks
+    /// [`EnrollmentConfig::enrollment_oid`] (R19, UC3-A3).
+    MissingEnrollmentOid,
+    /// The identity is known but not approved (R20, UC3-A2).
+    IdentityNotApproved,
+    /// The client chain ends at another enrollment root than the one the
+    /// identity is bound to (E13).
+    WrongEnrollmentRoot,
+    /// The CSR cannot be accepted.
     InvalidCsr(CsrError),
-    IdentityMismatch, // R21, UC3-A4
+    /// The common name of the CSR differs from the authenticated one (R21,
+    /// UC3-A4).
+    IdentityMismatch,
 }
 
 impl std::fmt::Display for EnrollmentRejectionReason {
@@ -52,9 +99,15 @@ impl std::fmt::Display for EnrollmentRejectionReason {
     }
 }
 
+/// A decision together with what is known about the client, for the audit
+/// trail.
 pub(crate) struct EnrollmentDecision {
+    /// Common name of the client certificate, `None` if it could not be read.
     pub common_name: Option<String>,
+    /// Whether the client chain was verified. If not, `common_name` is only
+    /// claimed.
     pub authenticated: bool,
+    /// What was decided.
     pub result: EnrollmentDecisionResult,
 }
 
@@ -72,6 +125,8 @@ impl EnrollmentDecision {
     }
 }
 
+/// Result of the decision with everything the audit trail needs. Callers
+/// outside the crate get the reduced [`EnrollmentOutcome`] instead.
 pub(crate) enum EnrollmentDecisionResult {
     Issued {
         certificate: CertificateDer<'static>,
@@ -82,6 +137,8 @@ pub(crate) enum EnrollmentDecisionResult {
     Rejected(EnrollmentRejectionReason),
 }
 
+/// Helper Struct; A client whose chain was verified against the trusted enrollment roots.
+/// Only build it after [`verify_client_chain`] succeeded.
 struct AuthenticatedClient {
     common_name: String,
     extended_key_usages: Vec<Oid>,
@@ -89,6 +146,17 @@ struct AuthenticatedClient {
     enrollment_root_ids: Vec<i64>,
 }
 
+/// Accepts any extended key usage, so that step 2 validates the chain as
+/// RFC 5280 defines it.
+///
+/// During chain validation, webpki also checks the extended key usages of
+/// intermediate CAs, as a limit on what they may issue. This is common
+/// practice, but not part of path validation in RFC 5280 (section 6), which EST
+/// requires (RFC 7030, section 3.3.2). The OR.NET draft demands the enrollment
+/// OID only in the client certificate (R19). With webpki's check, a chain would
+/// be rejected if an intermediate CA lists other usages but not the enrollment
+/// OID. The OID of the client certificate is therefore checked separately in
+/// step 3.
 struct AnyEku;
 
 impl webpki::ExtendedKeyUsageValidator for AnyEku {
@@ -97,6 +165,11 @@ impl webpki::ExtendedKeyUsageValidator for AnyEku {
     }
 }
 
+/// Decides on an enrollment request (steps 1 to 8).
+///
+/// A rejection is a regular result. An error means that the mediator itself
+/// could not decide. A certificate is already stored when this returns, but
+/// nothing is recorded in the audit trail: that is left to the caller.
 pub(crate) fn decide_enrollment(
     store: &Store,
     clock: &dyn Clock,
@@ -148,6 +221,8 @@ pub(crate) fn decide_enrollment(
     })
 }
 
+/// Step 1: parses the first certificate of the chain, i.e. the client's own.
+/// Nothing is verified yet, so its content is only claimed.
 fn parse_client_certificate(
     client_chain: &[CertificateDer],
 ) -> Result<ParsedCertificate, EnrollmentRejectionReason> {
@@ -155,9 +230,11 @@ fn parse_client_certificate(
         return Err(EnrollmentRejectionReason::EmptyChain);
     };
 
-    parse_certificate(end_entity_der).map_err(|e| EnrollmentRejectionReason::InvalidCertificate(e))
+    parse_certificate(end_entity_der).map_err(EnrollmentRejectionReason::InvalidCertificate)
 }
 
+/// For step 2: loads the trusted enrollment roots as trust anchors with their
+/// ids.
 fn load_trust_anchors(store: &Store) -> Result<Vec<(i64, TrustAnchor<'static>)>, DecisionError> {
     let roots = store.list_enrollment_roots()?;
     roots
@@ -170,6 +247,7 @@ fn load_trust_anchors(store: &Store) -> Result<Vec<(i64, TrustAnchor<'static>)>,
         .map_err(DecisionError::InvalidCertificate)
 }
 
+/// For step 2: converts `now` into the time type webpki expects.
 fn unix_time(now: SystemTime) -> Result<UnixTime, DecisionError> {
     match now.duration_since(UNIX_EPOCH) {
         Ok(time) => Ok(UnixTime::since_unix_epoch(time)),
@@ -177,6 +255,9 @@ fn unix_time(now: SystemTime) -> Result<UnixTime, DecisionError> {
     }
 }
 
+/// Step 2: verifies the client chain against the trusted enrollment roots (R19)
+/// and returns the ids of the roots it ends at, needed in step 5. Several ids
+/// are possible if roots share the same subject and key.
 fn verify_client_chain(
     client_chain: &[CertificateDer],
     anchors: &[(i64, TrustAnchor<'static>)],
@@ -209,6 +290,8 @@ fn verify_client_chain(
         .collect())
 }
 
+/// Steps 3 to 6: decides for a client whose chain is verified, and continues
+/// with [`issue`] if all checks hold.
 fn decide_authenticated(
     store: &Store,
     now: SystemTime,
@@ -217,6 +300,7 @@ fn decide_authenticated(
     client: &AuthenticatedClient,
     csr_der: &CertificateSigningRequestDer,
 ) -> Result<EnrollmentDecisionResult, DecisionError> {
+    // Step 3: the client certificate must carry the enrollment OID
     if !client
         .extended_key_usages
         .contains(&enrollment_config.enrollment_oid)
@@ -226,6 +310,7 @@ fn decide_authenticated(
         ));
     }
 
+    // Step 4: the identity must be known and approved
     let Some(identity) = store.find_identity(&client.common_name)? else {
         return Ok(EnrollmentDecisionResult::Pending);
     };
@@ -235,6 +320,7 @@ fn decide_authenticated(
         ));
     }
 
+    // Step 5: the chain must end at the enrollment root bound to the identity
     if !client
         .enrollment_root_ids
         .contains(&identity.enrollment_root_id)
@@ -244,6 +330,7 @@ fn decide_authenticated(
         ));
     }
 
+    // Step 6: the CSR must be valid and name the authenticated client
     let csr = match parse_csr(csr_der) {
         Ok(csr) => csr,
         Err(e) => {
@@ -262,6 +349,9 @@ fn decide_authenticated(
     issue(store, now, mediator_root, enrollment_config, csr)
 }
 
+/// Steps 7 and 8: issues and stores the certificate for `csr`. The caller must
+/// have checked that the common name of the CSR is the authenticated, approved
+/// identity (steps 4 to 6).
 fn issue(
     store: &Store,
     now: SystemTime,
@@ -305,6 +395,9 @@ fn issue(
     })
 }
 
+/// Step 7: keeps the requested extended key usages the mediator knows (R29), in
+/// the order of the CSR and without duplicates. The result may be empty. The
+/// certificate is then issued without the extension.
 fn granted_extended_key_usages(requested: &[Oid], known: &[Oid]) -> Vec<Oid> {
     let mut granted: Vec<Oid> = Vec::new();
     for eku in requested {

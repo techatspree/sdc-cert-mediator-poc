@@ -16,10 +16,13 @@ pub enum Actor {
         /// Name of the administrator.
         name: String,
     },
+    /// A participant requesting a certificate.
     Participant {
-        /// Common name of the enrollment certificate, authenticated or only
-        /// claimed.
+        /// Common name of the enrollment certificate, `None` if it could not
+        /// be read.
         common_name: Option<String>,
+        /// Whether the certificate chain was verified. If not, `common_name`
+        /// is only claimed.
         authenticated: bool,
     },
 }
@@ -64,7 +67,9 @@ pub enum AuditEvent {
         /// Why the identity was rejected.
         reason: String,
     },
+    /// An SDC certificate was issued to a participant.
     CertificateIssued {
+        /// Serial number of the certificate, under which it is stored.
         serial: u64,
         /// The extended key usages requested in the CSR, including those
         /// dropped by R29. The granted ones can be read from the certificate
@@ -73,8 +78,12 @@ pub enum AuditEvent {
         /// filter removed, down to an empty result.
         requested_extended_key_usages: Vec<Oid>,
     },
+    /// A participant with a verified certificate chain requested a certificate,
+    /// but no administrator has added its identity yet (R23).
     EnrollmentPending,
+    /// An enrollment request was rejected.
     EnrollmentRejected {
+        /// Why the request was rejected.
         reason: String,
     },
 }

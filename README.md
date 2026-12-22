@@ -10,7 +10,7 @@ Prototype of a certificate mediator for SDC networks (Managed Profile), develope
 | Crate | Purpose |
 |---|---|
 | `pki-common` | Clock, keys, certificates, CSRs, CRLs, and certificate chain validation |
-| `mediator-core` | Mediator decisions (`decision`) and storage (`store`) |
+| `mediator-core` | Mediator decisions (`decision`, `enrollment`), audit trail (`audit`) and storage (`store`) |
 | `mediator-server` | EST and administrative interfaces |
 | `sim-participant` | Simulated participants |
 | `fixtures` | Test certificates (manufacturer roots, enrollment certificates, admin CA) |

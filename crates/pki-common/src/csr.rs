@@ -119,8 +119,9 @@ pub struct ParsedCsr {
 /// # Errors
 ///
 /// See [`CsrError`] for the reasons a CSR is rejected.
-pub fn parse_csr(csr: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrError> {
-    let (rest, csr) = X509CertificationRequest::from_der(csr).map_err(|_| CsrError::Malformed)?;
+pub fn parse_csr(csr_der: &CertificateSigningRequestDer) -> Result<ParsedCsr, CsrError> {
+    let (rest, csr) =
+        X509CertificationRequest::from_der(csr_der).map_err(|_| CsrError::Malformed)?;
 
     if !rest.is_empty() {
         return Err(CsrError::Malformed);

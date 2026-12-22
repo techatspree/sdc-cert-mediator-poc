@@ -42,6 +42,7 @@ pub enum DecisionError {
     Pki(pki_common::Error),
     /// A certificate could not be parsed as an X.509 trust anchor.
     InvalidCertificate(webpki::Error),
+    /// The clock is set before 1970, so no chain can be verified.
     ClockBeforeEpoch(SystemTimeError),
 }
 
@@ -277,6 +278,16 @@ pub fn withdraw_identity_approval(
     Ok(withdrawn)
 }
 
+/// Decides on an enrollment request and records the decision in the audit
+/// trail.
+///
+/// # Errors
+///
+/// Returns [`DecisionError::Store`] if reading, storing or logging fails,
+/// [`DecisionError::Pki`] if signing fails, [`DecisionError::InvalidCertificate`]
+/// if a stored enrollment root cannot be parsed and
+/// [`DecisionError::ClockBeforeEpoch`] if the clock is set before 1970. If only
+/// logging fails, an issued certificate is already stored but not returned.
 pub fn enroll(
     store: &Store,
     clock: &dyn Clock,
