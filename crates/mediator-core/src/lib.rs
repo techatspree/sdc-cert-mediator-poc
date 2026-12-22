@@ -3,6 +3,7 @@
 
 pub mod audit;
 pub mod decision;
+pub mod enrollment;
 pub mod store;
 
 #[cfg(test)]
