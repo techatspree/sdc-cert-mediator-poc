@@ -378,6 +378,7 @@ fn issue(
         not_before: now,
         validity: enrollment_config.certificate_validity,
         crl_distribution_point_uris: &crl_uris,
+        dns_names: &[],
     };
 
     let issued_certificate = issue_certificate(

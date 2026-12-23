@@ -5,7 +5,7 @@
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, Error, ExtendedKeyUsagePurpose,
-    IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SignatureAlgorithm,
+    IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SignatureAlgorithm
 };
 use rustls_pki_types::CertificateDer;
 use std::time::{Duration, SystemTime};
@@ -119,6 +119,7 @@ pub struct EndEntitySpec<'a> {
     pub validity: Duration,
     /// URIs of the CRL distribution point.
     pub crl_distribution_point_uris: &'a [&'a str],
+    pub dns_names: &'a [&'a str],
 }
 
 /// Issues an end-entity certificate for the public key `spki_der`, signed by
@@ -144,6 +145,12 @@ pub fn issue_certificate(
     params
         .distinguished_name
         .push(DnType::CommonName, spec.common_name);
+
+    params.subject_alt_names = spec
+        .dns_names
+        .iter()
+        .map(|name| Ok(SanType::DnsName((*name).try_into()?)))
+        .collect::<Result<Vec<_>, Error>>()?;
 
     params.not_before = time::OffsetDateTime::from(spec.not_before);
     params.not_after = time::OffsetDateTime::from(spec.not_before + spec.validity);
@@ -298,6 +305,7 @@ mod tests {
         ]
     }
 
+    const TEST_DNS_NAMES: &[&str] = &["mediator.test"];
     const TEST_CRL_URIS: &[&str] = &["http://mediator.local/crl", "http://backup.local/crl"];
 
     fn generate_root_ca_spec() -> RootCaSpec<'static> {
@@ -321,11 +329,12 @@ mod tests {
     }
 
     fn issue_test_certificate() -> (CertificateDer<'static>, CertificateDer<'static>) {
-        issue_test_certificate_with_ekus(&test_ekus())
+        issue_test_certificate_with(&test_ekus(), TEST_DNS_NAMES)
     }
 
-    fn issue_test_certificate_with_ekus(
+    fn issue_test_certificate_with(
         ekus: &[Oid],
+        dns_names: &[&str],
     ) -> (CertificateDer<'static>, CertificateDer<'static>) {
         let (root_certificate, root_key_pair) = generate_root_certificate();
         let spec = EndEntitySpec {
@@ -335,6 +344,7 @@ mod tests {
             not_before: test_end_entity_not_before(),
             validity: TEST_END_ENTITY_VALIDITY,
             crl_distribution_point_uris: TEST_CRL_URIS,
+            dns_names,
         };
         let spki_der = generate_key_pair(KeyAlgorithm::EcdsaP256)
             .expect("failed generating key pair for end certificate")
@@ -544,7 +554,8 @@ mod tests {
         // clientAuth is a standard purpose that x509-parser's
         // `ExtendedKeyUsage` would only expose as a boolean.
         let client_auth = Oid::new(vec![1, 3, 6, 1, 5, 5, 7, 3, 2]).expect("failed creating OID");
-        let (certificate, _) = issue_test_certificate_with_ekus(std::slice::from_ref(&client_auth));
+        let (certificate, _) =
+            issue_test_certificate_with(std::slice::from_ref(&client_auth), TEST_DNS_NAMES);
 
         assert_eq!(
             parse_certificate(&certificate)
@@ -552,5 +563,35 @@ mod tests {
                 .extended_key_usages,
             vec![client_auth]
         );
+    }
+
+    #[test]
+    fn end_entity_has_dns_name() {
+        let (end_entity_der, _) = issue_test_certificate();
+        let (_, cert) =
+            X509Certificate::from_der(&end_entity_der).expect("failed parsing end entity der");
+
+        let san = cert
+            .subject_alternative_name()
+            .expect("san extension duplicate or unparsable")
+            .expect("san extension missing");
+
+        assert_eq!(
+            san.value.general_names,
+            vec![GeneralName::DNSName("mediator.test")]
+        );
+    }
+
+    #[test]
+    fn end_entity_without_dns_names_has_no_san() {
+        let (end_entity_der, _) = issue_test_certificate_with(&test_ekus(), &[]);
+        let (_, cert) =
+            X509Certificate::from_der(&end_entity_der).expect("failed parsing end entity der");
+
+        let san = cert
+            .subject_alternative_name()
+            .expect("san extension duplicate or unparsable");
+
+        assert!(san.is_none(), "unexpected san extension: {san:?}");
     }
 }

@@ -122,6 +122,7 @@ impl TestCa {
             not_before,
             serial_number: self.next_serial.fetch_add(1, Relaxed),
             validity,
+            dns_names: &[],
         };
 
         let certificate = issue_certificate(
