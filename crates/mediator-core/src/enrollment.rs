@@ -67,7 +67,8 @@ pub enum EnrollmentRejectionReason {
     /// The client certificate cannot be parsed.
     InvalidCertificate(CertificateError),
     /// The client chain does not verify against any trusted enrollment root,
-    /// or a certificate in it is not valid at the time (R19, UC3-A3).
+    /// or a certificate in it is not valid at the time (R19, UC3-A3). The
+    /// validity of the enrollment root itself is not checked.
     InvalidChain(webpki::Error),
     /// The client certificate is no enrollment certificate: it lacks
     /// [`EnrollmentConfig::enrollment_oid`] (R19, UC3-A3).
@@ -137,7 +138,7 @@ pub(crate) enum EnrollmentDecisionResult {
     Rejected(EnrollmentRejectionReason),
 }
 
-/// Helper Struct; A client whose chain was verified against the trusted enrollment roots.
+/// A client whose chain was verified against the trusted enrollment roots.
 /// Only build it after [`verify_client_chain`] succeeded.
 struct AuthenticatedClient {
     common_name: String,
@@ -415,6 +416,7 @@ mod tests {
     use pki_common::{CsrSpec, create_csr};
 
     use crate::{
+        audit::{Actor, AuditEvent},
         decision::{
             create_or_approve_identity, enroll, load_or_create_mediator_root,
             withdraw_identity_approval,
@@ -614,6 +616,35 @@ mod tests {
         );
     }
 
+    /// RFC 5280 (section 6.1) does not count the self-signed root as part of the
+    /// validated path, so only the client certificate has to be valid (UC3-A3).
+    #[test]
+    fn expired_enrollment_root_is_accepted() {
+        let (env, mediator_root, test_ca) = setup();
+
+        // Outlives the root, which is valid for one hour.
+        let enrollment_credential = test_ca.issue(
+            DEVICE_NAME,
+            &[enrollment_oid()],
+            test_time(),
+            Duration::from_hours(3),
+        );
+        env.clock.advance(Duration::from_hours(2));
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(result, EnrollmentOutcome::Issued(_)),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
     #[test]
     fn certificate_without_enrollment_oid_is_rejected() {
         let (env, mediator_root, test_ca) = setup();
@@ -663,6 +694,352 @@ mod tests {
                 ))
             ),
             "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn chain_to_other_root_is_rejected() {
+        let (env, mediator_root, _) = setup();
+
+        let other_ca = manufacturer_ca();
+        env.trust(&other_ca);
+
+        let enrollment_credential = other_ca.issue(
+            DEVICE_NAME,
+            &[enrollment_oid()],
+            test_time(),
+            Duration::from_hours(1),
+        );
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::WrongEnrollmentRoot)
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn garbage_csr_is_rejected() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll(
+            &env.store,
+            &env.clock,
+            &mediator_root,
+            &enrollment_config(),
+            &[enrollment_credential.certificate],
+            &CertificateSigningRequestDer::from(vec![1, 2, 3]),
+        )
+        .expect("failed to enroll");
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::InvalidCsr(
+                    CsrError::Malformed
+                ))
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn csr_with_other_identity_is_rejected() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            "device-02",
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        assert!(
+            matches!(
+                result,
+                EnrollmentOutcome::Rejected(EnrollmentRejectionReason::IdentityMismatch)
+            ),
+            "unexpected outcome: {result:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_ekus_are_dropped() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[
+                known_eku(),
+                known_eku(),
+                Oid::new(vec![2, 25, 42]).expect("failed creating oid"),
+            ],
+            enrollment_credential,
+        );
+
+        let EnrollmentOutcome::Issued(certificate) = &result else {
+            panic!("unexpected outcome: {result:?}");
+        };
+        let certificate = parse_certificate(certificate).expect("failed parsing certificate");
+        assert_eq!(certificate.extended_key_usages, vec![known_eku()]);
+    }
+
+    #[test]
+    fn only_unknown_ekus_give_certificate_without_eku() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[Oid::new(vec![2, 25, 42]).expect("failed creating oid")],
+            enrollment_credential,
+        );
+
+        let EnrollmentOutcome::Issued(certificate) = &result else {
+            panic!("unexpected outcome: {result:?}");
+        };
+        let certificate = parse_certificate(certificate).expect("failed parsing certificate");
+        assert_eq!(certificate.extended_key_usages, vec![]);
+    }
+
+    #[test]
+    fn issued_certificate_chains_to_mediator_root() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let enrollment_credential = enrollment_credential(&test_ca, DEVICE_NAME);
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential,
+        );
+
+        let EnrollmentOutcome::Issued(certificate) = result else {
+            panic!("unexpected outcome: {result:?}");
+        };
+        let anchor = webpki::anchor_from_trusted_cert(&mediator_root.certificate)
+            .expect("failed reading mediator root")
+            .to_owned();
+        let time = unix_time(test_time()).expect("test time should be after 1970");
+
+        // The id is arbitrary, it only has to come back.
+        let ids = verify_client_chain(&[certificate], &[(1, anchor)], time)
+            .expect("certificate should chain to the mediator root");
+
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn serials_increase() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let issue_and_read_serial = || {
+            let result = enroll_with(
+                &env,
+                &mediator_root,
+                DEVICE_NAME,
+                &[known_eku()],
+                enrollment_credential(&test_ca, DEVICE_NAME),
+            );
+            let EnrollmentOutcome::Issued(certificate) = result else {
+                panic!("unexpected outcome: {result:?}");
+            };
+            webpki::EndEntityCert::try_from(&certificate)
+                .expect("failed reading certificate")
+                .serial()
+                .to_vec()
+        };
+
+        assert_eq!(issue_and_read_serial(), [1]);
+        assert_eq!(issue_and_read_serial(), [2]);
+    }
+
+    #[test]
+    fn issued_certificate_is_audited() {
+        let (env, mediator_root, test_ca) = setup();
+
+        // The unknown usage is not granted, but still recorded as requested.
+        let requested = vec![
+            known_eku(),
+            Oid::new(vec![2, 25, 42]).expect("failed creating oid"),
+        ];
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &requested,
+            enrollment_credential(&test_ca, DEVICE_NAME),
+        );
+
+        assert!(
+            matches!(result, EnrollmentOutcome::Issued(_)),
+            "unexpected outcome: {result:?}"
+        );
+
+        let records = env
+            .store
+            .read_audit_records()
+            .expect("failed reading audit records");
+        let record = records.last().expect("issuance should be recorded");
+        assert_eq!(
+            record.actor,
+            Actor::Participant {
+                common_name: Some(DEVICE_NAME.to_string()),
+                authenticated: true,
+            }
+        );
+        assert_eq!(
+            record.event,
+            AuditEvent::CertificateIssued {
+                serial: 1,
+                requested_extended_key_usages: requested,
+            }
+        );
+    }
+
+    #[test]
+    fn pending_enrollment_is_audited() {
+        let (env, mediator_root, test_ca) = setup();
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            "device-02",
+            &[known_eku()],
+            enrollment_credential(&test_ca, "device-02"),
+        );
+
+        assert!(
+            matches!(result, EnrollmentOutcome::Pending),
+            "unexpected outcome: {result:?}"
+        );
+
+        let records = env
+            .store
+            .read_audit_records()
+            .expect("failed reading audit records");
+        let record = records
+            .last()
+            .expect("pending enrollment should be recorded");
+        assert_eq!(
+            record.actor,
+            Actor::Participant {
+                common_name: Some("device-02".to_string()),
+                authenticated: true,
+            }
+        );
+        assert_eq!(record.event, AuditEvent::EnrollmentPending);
+    }
+
+    #[test]
+    fn chain_rejection_logs_claimed_name() {
+        let (env, mediator_root, _) = setup();
+        let untrusted_ca = manufacturer_ca();
+
+        let result = enroll_with(
+            &env,
+            &mediator_root,
+            DEVICE_NAME,
+            &[known_eku()],
+            enrollment_credential(&untrusted_ca, DEVICE_NAME),
+        );
+
+        let EnrollmentOutcome::Rejected(reason @ EnrollmentRejectionReason::InvalidChain(_)) =
+            &result
+        else {
+            panic!("unexpected outcome: {result:?}");
+        };
+
+        let records = env
+            .store
+            .read_audit_records()
+            .expect("failed reading audit records");
+        let record = records.last().expect("rejection should be recorded");
+        assert_eq!(
+            record.actor,
+            Actor::Participant {
+                common_name: Some(DEVICE_NAME.to_string()),
+                authenticated: false,
+            }
+        );
+        assert_eq!(
+            record.event,
+            AuditEvent::EnrollmentRejected {
+                reason: reason.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn empty_chain_logs_no_name() {
+        let (env, mediator_root, test_ca) = setup();
+
+        // The CSR names the device, but without a client certificate that name
+        // must not reach the audit trail.
+        let csr_spec = CsrSpec {
+            common_name: DEVICE_NAME,
+            extended_key_usages: &[known_eku()],
+        };
+        let key_pair = enrollment_credential(&test_ca, DEVICE_NAME).key_pair;
+        let csr = create_csr(&csr_spec, &key_pair).expect("failed creating csr");
+
+        let result = enroll(
+            &env.store,
+            &env.clock,
+            &mediator_root,
+            &enrollment_config(),
+            &[],
+            &csr,
+        )
+        .expect("failed to enroll");
+
+        let EnrollmentOutcome::Rejected(reason @ EnrollmentRejectionReason::EmptyChain) = &result
+        else {
+            panic!("unexpected outcome: {result:?}");
+        };
+
+        let records = env
+            .store
+            .read_audit_records()
+            .expect("failed reading audit records");
+        let record = records.last().expect("rejection should be recorded");
+        assert_eq!(
+            record.actor,
+            Actor::Participant {
+                common_name: None,
+                authenticated: false,
+            }
+        );
+        assert_eq!(
+            record.event,
+            AuditEvent::EnrollmentRejected {
+                reason: reason.to_string(),
+            }
         );
     }
 }

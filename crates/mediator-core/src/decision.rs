@@ -1,5 +1,6 @@
-//! Domain logic of the mediator. Every decision is made here, `store` only
-//! persists its results.
+//! Domain logic of the mediator. Enrollment requests are decided in
+//! `enrollment` and recorded here, every other decision is made here. `store`
+//! only persists the results.
 
 use std::time::{Duration, SystemTimeError};
 
