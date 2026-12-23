@@ -8,8 +8,10 @@
 use rcgen::{CertificateParams, DistinguishedName, DnType, Error, KeyPair};
 use rustls_pki_types::CertificateSigningRequestDer;
 use x509_parser::{
-    asn1_rs::FromDer, certification_request::X509CertificationRequest,
-    cri_attributes::ParsedCriAttribute, oid_registry::OID_X509_EXT_EXTENDED_KEY_USAGE,
+    asn1_rs::FromDer,
+    certification_request::X509CertificationRequest,
+    cri_attributes::ParsedCriAttribute,
+    oid_registry::{OID_PKCS9_CHALLENGE_PASSWORD, OID_X509_EXT_EXTENDED_KEY_USAGE},
 };
 
 use crate::{
@@ -69,6 +71,12 @@ pub enum CsrError {
     /// The subject contains more than one common name, so the identity is
     /// not unique.
     AmbiguousCommonName,
+    /// The CSR contains a challenge password. EST uses it to bind the CSR to
+    /// the TLS connection (`tls-unique`), and a server must verify the value if
+    /// it is present (RFC 7030, section 3.5). This is not possible with TLS 1.3,
+    /// for which `tls-unique` is not defined (RFC 9266), so the CSR is rejected
+    /// instead of ignoring the value.
+    UnsupportedChannelBinding,
     /// The CSR is not valid DER, has trailing bytes, contains more than one
     /// extended key usage extension, or uses OID arcs larger than `u64`.
     Malformed,
@@ -80,6 +88,7 @@ impl std::fmt::Display for CsrError {
             Self::InvalidSignature => write!(f, "Invalid CSR signature"),
             Self::MissingCommonName => write!(f, "Missing common name"),
             Self::AmbiguousCommonName => write!(f, "Ambiguous common name"),
+            Self::UnsupportedChannelBinding => write!(f, "Unsupported channel binding"),
             Self::Malformed => write!(f, "Malformed CSR"),
         }
     }
@@ -134,6 +143,14 @@ pub fn parse_csr(csr_der: &CertificateSigningRequestDer) -> Result<ParsedCsr, Cs
 
     let common_name = single_common_name(&csr.certification_request_info.subject)?;
 
+    if csr
+        .certification_request_info
+        .iter_attributes()
+        .any(|attr| attr.oid == OID_PKCS9_CHALLENGE_PASSWORD)
+    {
+        return Err(CsrError::UnsupportedChannelBinding);
+    }
+
     // Collect the EKU extension from the extension request attribute.
     let eku_extensions = csr
         .certification_request_info
@@ -165,6 +182,11 @@ pub fn parse_csr(csr_der: &CertificateSigningRequestDer) -> Result<ParsedCsr, Cs
 
 #[cfg(test)]
 mod tests {
+    use der::{
+        Encode,
+        asn1::{SetOfVec, Utf8StringRef},
+    };
+
     use super::*;
     use crate::generate_key_pair;
 
@@ -176,6 +198,8 @@ mod tests {
     }
 
     const TEST_COMMON_NAME: &str = "Test Device 1";
+    /// `challengePassword` (RFC 2985, section 5.4.1), as arcs for rcgen.
+    const CHALLENGE_PASSWORD_OID: &[u64] = &[1, 2, 840, 113549, 1, 9, 7];
 
     fn create_certificate_signing_request(ekus: &[Oid]) -> CertificateSigningRequestDer<'static> {
         let spec = CsrSpec {
@@ -219,5 +243,38 @@ mod tests {
         let csr_der_mut = CertificateSigningRequestDer::from(bytes);
         let parsed_result = parse_csr(&csr_der_mut);
         assert!(matches!(parsed_result, Err(CsrError::InvalidSignature)))
+    }
+
+    #[test]
+    fn csr_with_challenge_password_is_rejected() {
+        // `create_csr` cannot add attributes, so rcgen is used directly.
+        let key_pair =
+            generate_key_pair(crate::KeyAlgorithm::EcdsaP256).expect("failed generating key pair");
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, TEST_COMMON_NAME);
+        // The values of a CSR attribute are always a SET (RFC 2986, section 4.1).
+        let values = SetOfVec::try_from(vec![
+            Utf8StringRef::new("test").expect("failed creating UTF-8 string"),
+        ])
+        .and_then(|values| values.to_der())
+        .expect("failed encoding attribute values");
+        let challenge_password = rcgen::Attribute {
+            oid: CHALLENGE_PASSWORD_OID,
+            values,
+        };
+        let csr_der = params
+            .serialize_request_with_attributes(&key_pair, vec![challenge_password])
+            .map(CertificateSigningRequestDer::from)
+            .expect("failed creating certificate signing request");
+
+        let result = parse_csr(&csr_der);
+
+        assert!(
+            matches!(result, Err(CsrError::UnsupportedChannelBinding)),
+            "unexpected result: {result:?}"
+        );
     }
 }
